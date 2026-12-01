@@ -12,7 +12,7 @@
     "colorize-template": "^1.0.0",
     "commander": "^15.0.0",
     "execa": "^10.2.1",
-    "nypm": "^0.6.11",
+    "nypm": "^0.6.12",
     "picocolors": "^1.1.1"
   }
 }

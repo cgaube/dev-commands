@@ -53,8 +53,9 @@ and the default branch is at the bottom, because all work starts from it.
   branch, `✓` a merged branch (green when it is the current branch), `·` a
   branch that does not exist locally, `◆` the default branch.
 - Two or more merged branches of a stack fold into one line, for example
-  `✓ 1–3 3 merged ▸`. Press `enter` or click the line to open it. Press `z` on a
-  branch of the stack to fold them again.
+  `✓ 1–3 merged ▸`. Press `enter` or click the line to open it. Press `z` on a
+  branch of the stack to fold them again. A single merged branch also folds when
+  it is no longer local: `✓ 1 merged ▸`.
 - `⟳ S to sync` on a stack header: merged branches of the stack still exist
   locally. `S` deletes them, and rebases the branches above them.
 - A stack shows its top branch first. The number is the position in the stack,
@@ -178,8 +179,9 @@ repository.
 Press the key that the box shows. In a blue box, `enter` confirms. In a yellow
 or red box, press `y`: there `enter` never confirms. All other keys cancel. For
 0.4 seconds after the box opens, all keys cancel it: fast typing does not
-confirm a box that you did not read. Messages that need no answer, for example
-`pushed` or an error of a command, show in the status line only.
+confirm a box that you did not read. The list of the cleanup is different: see
+[Update and clean up](#update-and-clean-up). Messages that need no answer, for
+example `pushed` or an error of a command, show in the status line only.
 
 The status line shows a running action with an animation until it ends. Then the
 result stays for 5 seconds and goes away. The `statusSeconds` setting changes
@@ -323,12 +325,27 @@ Press `S` on the default branch. The TUI:
 
 1. Fetches origin with `--prune`, and fast-forwards the default branch. When it
    has local commits, it stops.
-2. Syncs each stack that has merged branches (`gh stack sync --prune`). This
-   pushes the stack. Then it checks out your branch again, or the default branch
-   when the sync deleted yours. A conflict stops all: fix the rebase first.
-3. Looks for local branches whose work is in the default branch: merged, or
-   squash-merged (the check of `git delete-squashed-branches` from git-extras,
-   without git-extras). A yellow box lists them. Press `y` to delete them.
+2. Reads the PRs of the stack branches from GitHub, and looks for local branches
+   whose work is in the default branch: merged, or squash-merged (the check of
+   `git delete-squashed-branches` from git-extras, without git-extras).
+3. Shows a list of what it can clean up. Nothing is synced or deleted yet.
+
+All the items are checked. Press `space` to check or uncheck one, `a` for all or
+none, `y` to run the checked items, and `esc` to cancel. The list has:
+
+- **Stacks with merged branches:** `gh stack sync --prune`. It deletes the
+  merged branches, rebases the others, and pushes them. A stack is one item:
+  `gh stack` syncs all of it. When all its branches are merged, the stack is
+  also removed from this repository (`gh stack unstack --local`). It stays on
+  GitHub.
+- **Finished stacks:** stacks of which all the branches are merged and no longer
+  local. They are removed.
+- **Merged branches:** normal branches, deleted.
+
+After the syncs, the TUI checks out your branch again, or the default branch
+when a sync deleted yours. When a stack fails, the others continue, and the
+status line tells which one failed. A rebase that stays in progress stops all:
+fix it first. `u` undoes the rebases of all the synced stacks.
 
 The cleanup never deletes a stack branch, the current branch, or a branch that
 another worktree uses: `gh stack` must delete stack branches, or the stack

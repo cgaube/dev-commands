@@ -25,16 +25,14 @@ import {
   foldKey,
   isMerged,
   listItems,
-  needsSync,
   stackKey,
   type Fold,
   type Item,
 } from './listItems'
-import { findMergedBranches, type MergedBranch } from '#src/data/cleanup'
-import { loadModel } from '#src/data/model'
 import { Activity, spinnerAt, useFrame } from './Activity'
 import { HintBar, hintsWidth, type HintItem } from './Kbd'
-import { Modal, type Severity } from './Modal'
+import { Modal, ModalBody, type Severity, type ModalText } from './Modal'
+import { PickModal, type PickItem } from './PickModal'
 import { DraftModal, draftLayout } from './DraftModal'
 import { editText } from './editor'
 import type { AIProvider } from '#common/ai'
@@ -66,6 +64,17 @@ type Mode =
     }
   // The theme picker. `saved` is the theme to restore on cancel.
   | { type: 'theme'; saved: ThemeId }
+  // A list of checkboxes. See PickModal. `run` gets the check of each item.
+  // `readyAt` is the time when the list came.
+  | {
+      type: 'pick'
+      title: string
+      intro: string
+      items: PickItem[]
+      cursor: number
+      readyAt: number
+      run: (checked: boolean[]) => void
+    }
   // A question in a modal. See Modal.
   | {
       type: 'input'
@@ -77,11 +86,13 @@ type Mode =
       type: 'confirm'
       severity: Severity
       title: string
-      text: string
+      text: ModalText
       // The keys that answer. Any other key cancels. Only an info question
       // takes `return`: enter must not confirm a risky change by mistake.
       choices: Record<string, { label: string; run: () => void }>
     }
+
+type PickMode = Extract<Mode, { type: 'pick' }>
 
 // `working`: an action or a reload runs. The status line animates it.
 type Status = {
@@ -500,7 +511,7 @@ export function App({
   // questions use y.
   const confirm = (
     title: string,
-    text: string,
+    text: ModalText,
     label: string,
     run: () => void,
   ) =>
@@ -519,7 +530,11 @@ export function App({
       type: 'confirm',
       severity: 'warning',
       title: `Undo the last ${undo.label}`,
-      text: `Move ${Object.keys(undo.branches).join(', ')} back to where they were before the ${undo.label}. When the ${undo.label} was pushed, push again after the undo.`,
+      text: {
+        intro: `Move these branches back to where they were before the ${undo.label}:`,
+        bullets: Object.keys(undo.branches),
+        note: `When the ${undo.label} was pushed, push again after the undo.`,
+      },
       choices: {
         y: {
           label: 'undo',
@@ -553,7 +568,13 @@ export function App({
               type: 'confirm',
               severity: 'error',
               title: 'Branch not merged',
-              text: `${error.message} Git does not see a squash merge, so a squash-merged branch also shows here. When it is not merged, its commits are lost.`,
+              text: {
+                intro: error.message,
+                bullets: [
+                  'Git does not see a squash merge, so a squash-merged branch also shows here',
+                  'When it is not merged, its commits are lost',
+                ],
+              },
               choices: { y: { label: 'force delete', run: del(true, remote) } },
             })
             return 'not deleted'
@@ -620,23 +641,28 @@ export function App({
       run: () =>
         runAction('pushing the stack…', () => actions.push(repo, sel, pr)),
     }
+    const bullets = [
+      'Push all the branches of the stack to origin, with a lease for each one',
+      'No PR is opened',
+    ]
+    const note = 'Runs gh stack push.'
     if (!above.length) {
-      return confirm(
-        'Push stack',
-        'Push all the branches of the stack to origin, with a lease for each branch (gh stack push). No PR is opened.',
-        'push',
-        whole.run,
-      )
+      return confirm('Push stack', { bullets, note }, 'push', whole.run)
     }
     setMode({
       type: 'confirm',
       severity: 'info',
       title: 'Push stack',
-      text: [
-        'Push all the branches of the stack to origin, with a lease for each branch (gh stack push). No PR is opened.',
-        '',
-        `Press h to push only up to ${sel.name}: ${upTo.join(', ')}. ${above.length === 1 ? `${above[0]} stays` : `The ${above.length} branches above stay`} local.`,
-      ].join('\n'),
+      text: {
+        bullets: [
+          ...bullets,
+          `Press h to push only up to ${sel.name}: ${upTo.join(', ')}`,
+          above.length === 1
+            ? `With h, ${above[0]} stays local`
+            : `With h, the ${above.length} branches above stay local`,
+        ],
+        note,
+      },
       choices: {
         return: whole,
         h: {
@@ -650,72 +676,118 @@ export function App({
     })
   }
 
-  // S on the trunk: update it, sync the stacks with merged branches, then
-  // offer to delete the merged branches. The stacks go first: gh stack
-  // deletes their merged branches itself, and a stack branch that git
-  // deletes breaks the stack.
+  // S on the trunk: update it, then let the user choose what to clean up.
   const confirmUpdateTrunk = () => {
     if (!data) return
     const repo = data.repo
     const main = repo.defaultBranch
-    const stacks = data.sections
-      .filter((section) => needsSync(section, prs.data))
-      .map((section) => section.rows.find((r) => r.exists) ?? section.rows[0])
-    const syncText = stacks.length
-      ? ` Then sync the ${stacks.length} stack${stacks.length > 1 ? 's' : ''} with merged branches (gh stack sync --prune, which pushes).`
-      : ''
     confirm(
       `Update ${main}`,
-      `Fetch origin (and prune the deleted remote branches), then fast-forward ${main}.${syncText} Then look for the merged and squash-merged branches: you choose before they are deleted.`,
+      {
+        bullets: [
+          'Fetch origin, and prune the deleted remote branches',
+          `Fast-forward ${main}`,
+          'Look for merged stacks and branches',
+        ],
+        note: 'You choose what to clean up before anything is synced or deleted.',
+      },
       'update',
       () =>
         runAction(`updating ${main}…`, async () => {
-          const messages = [await actions.updateTrunk(repo)]
-          if (stacks.length)
-            messages.push(await actions.syncStacks(repo, stacks))
-          const fresh = await loadModel()
-          const keep = new Set(
-            fresh.rows.filter((r) => r.stack).map((r) => r.name),
-          )
-          keep.add(fresh.repo.currentBranch)
-          const merged = await findMergedBranches(main, keep)
-          if (merged.length) confirmDeleteMerged(merged)
-          else messages.push('no merged branches')
-          return messages.join(' · ')
+          const updated = await actions.updateTrunk(repo)
+          const plan = await actions.planCleanup()
+          if (!plan.items.length) return `${updated} · nothing to clean up`
+          pickCleanup(plan)
+          return updated
         }),
     )
   }
 
-  // List the merged branches, and delete them on y.
-  const confirmDeleteMerged = (branches: MergedBranch[]) => {
-    const SHOWN = 12
-    const lines = branches
-      .slice(0, SHOWN)
-      .map(
-        (b) => `• ${b.name}${b.how === 'squashed' ? ' (squash-merged)' : ''}`,
-      )
-    if (branches.length > SHOWN)
-      lines.push(`• and ${branches.length - SHOWN} more`)
+  // The list of what can be cleaned up, all checked. y runs the checked
+  // ones.
+  const pickCleanup = ({ items, prs }: actions.CleanupPlan) => {
+    const choices = items.map((item): PickItem => {
+      if (item.type === 'branch') {
+        const { name, how } = item.branch
+        return {
+          id: `branch:${name}`,
+          label: name,
+          note: how === 'squashed' ? 'delete (squash-merged)' : 'delete',
+          checked: true,
+        }
+      }
+      const details = item.deletes.map((name) => `delete ${name}`)
+      if (item.deletes.length && !item.remove)
+        details.push('rebase and push the rest')
+      if (item.remove) details.push('remove the stack (it stays on GitHub)')
+      return {
+        id: `stack:${item.key}`,
+        label: item.title,
+        note: item.deletes.length ? 'sync' : undefined,
+        details,
+        checked: true,
+      }
+    })
     setMode({
-      type: 'confirm',
-      severity: 'warning',
-      title: `Delete ${branches.length} merged branch${branches.length > 1 ? 'es' : ''}`,
-      text: [
-        'Their work is in the default branch. Only the local branches go: stack branches and the current branch stay.',
-        '',
-        ...lines,
-      ].join('\n'),
-      choices: {
-        y: {
-          label: 'delete',
-          run: () =>
-            runAction('deleting the merged branches…', () =>
-              actions.deleteMergedBranches(branches),
-            ),
-        },
-      },
+      type: 'pick',
+      title: 'Clean up',
+      intro: 'Choose what to clean up:',
+      items: choices,
+      cursor: 0,
+      readyAt: Date.now(),
+      run: (checked) =>
+        runAction('cleaning up…', () =>
+          actions.runCleanup(
+            items.filter((_, i) => checked[i]),
+            prs,
+          ),
+        ),
     })
   }
+
+  // The keys of a list of checkboxes.
+  const pickKey = (pick: PickMode, k: string) => {
+    const n = pick.items.length
+    const move = (by: number) =>
+      setMode({ ...pick, cursor: (pick.cursor + by + n) % n })
+    switch (k) {
+      case 'up':
+      case 'k':
+        return move(-1)
+      case 'down':
+      case 'j':
+        return move(1)
+      case ' ':
+        return togglePick(pick, pick.cursor)
+      case 'a': {
+        const checked = !pick.items.every((item) => item.checked)
+        return setMode({
+          ...pick,
+          items: pick.items.map((item) => ({ ...item, checked })),
+        })
+      }
+      case 'y': {
+        // While an action runs, a new one does not start. Keep the list open.
+        if (busy || Date.now() - pick.readyAt < ARM_DELAY) return
+        if (!pick.items.some((item) => item.checked))
+          return setStatus({ text: 'nothing selected', variant: 'error' })
+        setMode({ type: 'list' })
+        return pick.run(pick.items.map((item) => item.checked))
+      }
+      case 'escape':
+      case 'q':
+        return setMode({ type: 'list' })
+    }
+  }
+
+  const togglePick = (pick: PickMode, at: number) =>
+    setMode({
+      ...pick,
+      cursor: at,
+      items: pick.items.map((item, i) =>
+        i === at ? { ...item, checked: !item.checked } : item,
+      ),
+    })
 
   // Handle one key press. A click on a key cap or a row calls it too.
   const handleKey = (k: string) => {
@@ -740,6 +812,7 @@ export function App({
       choice?.run()
       return
     }
+    if (mode.type === 'pick') return pickKey(mode, k)
     if (mode.type === 'theme') {
       const i = THEME_IDS.indexOf(theme)
       const n = THEME_IDS.length
@@ -965,7 +1038,13 @@ export function App({
             type: 'confirm',
             severity: 'warning',
             title: 'Abort rebase',
-            text: 'Stop the rebase and restore the branches as they were before it. The conflict fixes are lost.',
+            text: {
+              bullets: [
+                'Stop the rebase',
+                'Restore the branches as they were before it',
+                'The conflict fixes are lost',
+              ],
+            },
             choices: {
               y: {
                 label: 'abort',
@@ -1059,10 +1138,15 @@ export function App({
         if (sel.stack) return confirmPushStack(sel)
         const openPr = pr && pr.status !== 'merged' && pr.status !== 'closed'
         return confirm(
-          sel.stack ? 'Push stack' : 'Push branch',
-          sel.stack
-            ? `Push all the branches of the stack to origin, with a lease for each branch (gh stack push). No PR is opened.`
-            : `Force-push ${sel.name} to origin (with lease).${openPr ? ` PR #${pr.number} gets the new commits.` : ' No PR is opened: press P for that.'}`,
+          'Push branch',
+          {
+            bullets: [
+              `Force-push ${sel.name} to origin, with a lease`,
+              openPr
+                ? `PR #${pr.number} gets the new commits`
+                : 'No PR is opened: press P for that',
+            ],
+          },
           'push',
           () =>
             runAction(`pushing ${sel.name}…`, () =>
@@ -1074,7 +1158,13 @@ export function App({
         if (sel.stack)
           return confirm(
             'Submit stack',
-            'Push all the branches of the stack to origin, and open the missing PRs as drafts (gh stack submit).',
+            {
+              bullets: [
+                'Push all the branches of the stack to origin',
+                'Open the missing PRs as drafts',
+              ],
+              note: 'Runs gh stack submit.',
+            },
             'submit',
             () =>
               runAction('submitting the stack…', () =>
@@ -1100,7 +1190,12 @@ export function App({
         if (prAgent) return writeDraft({ kind: 'pr', row: sel })
         return confirm(
           'Create PR',
-          `Force-push ${sel.name} to origin (with lease), then open a draft PR against ${repo.defaultBranch} with the commit messages.`,
+          {
+            bullets: [
+              `Force-push ${sel.name} to origin, with a lease`,
+              `Open a draft PR against ${repo.defaultBranch} with the commit messages`,
+            ],
+          },
           'create PR',
           () =>
             runAction(`pushing ${sel.name}…`, () =>
@@ -1117,16 +1212,30 @@ export function App({
           })
         return confirm(
           'Sync stack',
-          `Fetch, rebase the stack onto ${sel.stack.trunk}, push, and delete the local branches of merged PRs. Press u after to undo the rebase.`,
+          {
+            bullets: [
+              'Fetch from origin',
+              `Rebase the stack onto ${sel.stack.trunk}`,
+              'Push the branches',
+              'Delete the local branches of merged PRs',
+            ],
+            note: 'Press u after to undo the rebase.',
+          },
           'sync',
           () => runAction('syncing…', () => actions.sync(repo, sel)),
         )
       case 'r':
         return confirm(
           sel.stack ? 'Rebase stack' : 'Rebase branch',
-          sel.stack
-            ? `Rebase all the branches of the stack onto ${sel.stack.trunk}, without a push. Press u after to undo.`
-            : `Rebase ${sel.name} onto ${repo.defaultBranch}, without a push. Press u after to undo.`,
+          {
+            bullets: [
+              sel.stack
+                ? `Rebase all the branches of the stack onto ${sel.stack.trunk}`
+                : `Rebase ${sel.name} onto ${repo.defaultBranch}`,
+              'Nothing is pushed',
+            ],
+            note: 'Press u after to undo.',
+          },
           'rebase',
           () => runAction('rebasing…', () => actions.rebase(repo, sel)),
         )
@@ -1146,7 +1255,13 @@ export function App({
             type: 'confirm',
             severity: 'warning',
             title: 'Remove stack',
-            text: 'All the branches of this stack are merged. Remove the stack from this repository? It stays on GitHub.',
+            text: {
+              intro: 'All the branches of this stack are merged.',
+              bullets: [
+                'Remove the stack from this repository',
+                'It stays on GitHub',
+              ],
+            },
             choices: {
               y: {
                 label: 'remove',
@@ -1284,7 +1399,10 @@ export function App({
   const narrow = width < NARROW
   // The rows of the panes: all but the header, the footer and the margin.
   const modalOpen =
-    mode.type === 'confirm' || mode.type === 'input' || mode.type === 'draft'
+    mode.type === 'confirm' ||
+    mode.type === 'pick' ||
+    mode.type === 'input' ||
+    mode.type === 'draft'
   const filtering = mode.type === 'filter'
   const footerHints: HintItem[] = filtering
     ? [
@@ -1518,6 +1636,24 @@ export function App({
           onPress={handleKey}
         />
       )}
+      {mode.type === 'pick' && (
+        <PickModal
+          title={mode.title}
+          intro={mode.intro}
+          items={mode.items}
+          cursor={mode.cursor}
+          width={width}
+          height={height}
+          hints={[
+            { key: ' ', label: 'toggle' },
+            { key: 'a', label: 'all / none' },
+            { key: 'y', label: 'run' },
+            { key: 'escape', label: 'cancel' },
+          ]}
+          onPress={handleKey}
+          onToggle={(i) => togglePick(mode, i)}
+        />
+      )}
       {mode.type === 'confirm' && (
         <Modal
           severity={mode.severity}
@@ -1533,9 +1669,7 @@ export function App({
           ]}
           onPress={handleKey}
         >
-          <text fg={color.text} wrapMode="word">
-            {mode.text}
-          </text>
+          <ModalBody text={mode.text} />
         </Modal>
       )}
       {mode.type === 'input' && (

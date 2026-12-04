@@ -219,13 +219,16 @@ function FoldLine({
   const [hover, setHover] = useState(false)
   const dim = selected ? color.text : color.dim
   const positions = fold.rows.map((r) => r.stack?.position ?? 0)
-  const range = `${Math.min(...positions)}–${Math.max(...positions)}`
+  const low = Math.min(...positions)
+  const high = Math.max(...positions)
+  const range = low === high ? `${low}` : `${low}–${high}`
   const numbers = fold.rows
     .map((r) => prs?.[r.name]?.number)
     .filter(Boolean)
     .map((n) => `#${n}`)
     .join(' ')
-  const label = `${fold.rows.length} merged`
+  // The positions tell which branches, so do not repeat their count.
+  const label = 'merged'
   return (
     <box
       flexDirection="row"

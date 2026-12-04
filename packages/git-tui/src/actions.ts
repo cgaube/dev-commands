@@ -3,11 +3,12 @@
 
 import { CommandError, gh, git, gitOrNull, run } from './data/exec'
 import type { RebaseState, Repo } from './data/git'
-import type { Pr } from './data/github'
-import type { MergedBranch } from './data/cleanup'
-import type { Row } from './data/model'
+import { listPrs, type Pr } from './data/github'
+import { findMergedBranches, type MergedBranch } from './data/cleanup'
+import { loadModel, type Model, type Row } from './data/model'
 import { joinText, type PrText } from './prDescription'
 import { clearSnapshot, restoreSnapshot, saveSnapshot } from './data/undo'
+import { isMerged, needsSync, stackKey } from './ui/listItems'
 
 // Git cannot open an editor without a terminal. Keep the commit messages.
 const NO_EDITOR = { GIT_EDITOR: 'true' }
@@ -229,18 +230,130 @@ export async function updateTrunk(repo: Repo): Promise<string> {
     : pulled
 }
 
-// Sync each of these stacks (one row of each stack), then check out the
-// branch of the user again. When a sync deleted that branch, check out the
-// default branch. A conflict stops all: the user fixes the rebase first.
-export async function syncStacks(repo: Repo, rows: Row[]): Promise<string> {
-  const back = repo.currentBranch
-  for (const row of rows) await sync(repo, row)
-  const target =
-    back && (await gitOrNull(['rev-parse', '--verify', `refs/heads/${back}`]))
-      ? back
-      : repo.defaultBranch
-  await checkout(target)
-  return `synced ${rows.length} stack${rows.length > 1 ? 's' : ''}`
+// One thing that the cleanup can do. The user chooses which ones to run.
+export type CleanupItem =
+  | {
+      type: 'stack'
+      // The first branch of the stack. It stays the same after a sync.
+      key: string
+      title: string
+      // The local branches that the sync deletes. Empty: no sync.
+      deletes: string[]
+      // True when all the branches of the stack are merged: remove it.
+      remove: boolean
+    }
+  | { type: 'branch'; branch: MergedBranch }
+
+export type CleanupPlan = {
+  items: CleanupItem[]
+  prs: Record<string, Pr>
+}
+
+const stacksOf = ({ sections }: Model) =>
+  sections.filter((section) => section.kind === 'stack')
+
+// Find what the cleanup can do, after an update of the default branch. It
+// changes nothing. Read the PRs from GitHub first: the PRs on screen can be
+// older than the merge.
+export async function planCleanup(): Promise<CleanupPlan> {
+  const model = await loadModel()
+  const names = model.rows.filter((r) => r.stack).map((r) => r.name)
+  const prs = names.length ? await listPrs(names) : {}
+  const items: CleanupItem[] = []
+  for (const section of stacksOf(model)) {
+    const { title, rows } = section
+    const remove = rows.every((r) => isMerged(r, prs))
+    const deletes = needsSync(section, prs)
+      ? rows.filter((r) => r.exists && isMerged(r, prs)).map((r) => r.name)
+      : []
+    if (!deletes.length && !(remove && rows.every((r) => !r.exists))) continue
+    const key = stackKey(rows[0])
+    items.push({ type: 'stack', key, title, deletes, remove })
+  }
+  const keep = new Set([...names, model.repo.currentBranch])
+  const merged = await findMergedBranches(model.repo.defaultBranch, keep)
+  for (const branch of merged) items.push({ type: 'branch', branch })
+  return { items, prs }
+}
+
+// Run the chosen items. The stacks go first: gh stack deletes their merged
+// branches itself. A stack that fails does not stop the others, except when
+// a rebase stays in progress: the user fixes it first.
+export async function runCleanup(
+  items: CleanupItem[],
+  prs: Record<string, Pr>,
+): Promise<string> {
+  const stacks = items.filter((item) => item.type === 'stack')
+  const branches = items.flatMap((item) =>
+    item.type === 'branch' ? [item.branch] : [],
+  )
+  const failed: string[] = []
+  let synced = 0
+  let removed = 0
+
+  const attempt = async (title: string, fn: () => Promise<unknown>) => {
+    try {
+      await fn()
+      return true
+    } catch (error) {
+      if ((await loadModel()).repo.rebase) throw error
+      const reason = error instanceof Error ? error.message : String(error)
+      failed.push(`${title} failed: ${reason}`)
+      return false
+    }
+  }
+
+  // The sections of the chosen stacks, read again: each step can change
+  // them.
+  const chosen = async (keys: string[]) => {
+    const model = await loadModel()
+    const sections = stacksOf(model).filter((s) =>
+      keys.includes(stackKey(s.rows[0])),
+    )
+    return { repo: model.repo, sections }
+  }
+
+  const toSync = stacks.filter((s) => s.deletes.length).map((s) => s.key)
+  if (toSync.length) {
+    const { repo, sections } = await chosen(toSync)
+    const back = repo.currentBranch
+    // One undo point for all the stacks.
+    await saveSnapshot(
+      repo.gitDir,
+      'sync',
+      sections.flatMap((s) => s.rows.map((r) => r.name)),
+    )
+    for (const { title, rows } of sections) {
+      const row = rows.find((r) => r.exists)
+      if (!row) continue
+      await attempt(title, async () => {
+        if (!(await syncStack(row))) failed.push(`${title}: push failed`)
+        synced++
+      })
+    }
+    // Check out the branch of the user again. When a sync deleted it, check
+    // out the default branch.
+    const exists =
+      back && (await gitOrNull(['rev-parse', '--verify', `refs/heads/${back}`]))
+    await checkout(exists ? back : repo.defaultBranch)
+  }
+
+  for (const { key, title } of stacks.filter((s) => s.remove)) {
+    const { repo, sections } = await chosen([key])
+    const rows = sections[0]?.rows
+    // A branch that is still local stays in its stack, also when it is
+    // merged.
+    if (!rows?.every((r) => !r.exists && isMerged(r, prs))) continue
+    if (await attempt(title, () => removeStack(repo, rows[0]))) removed++
+  }
+
+  const count = (n: number) => `${n} stack${n > 1 ? 's' : ''}`
+  return [
+    ...(synced ? [`synced ${count(synced)}`] : []),
+    ...(removed ? [`removed ${count(removed)}`] : []),
+    ...(branches.length ? [await deleteMergedBranches(branches)] : []),
+    ...failed,
+  ].join(' · ')
 }
 
 // Delete local branches whose work is in the default branch. See
@@ -260,16 +373,22 @@ export async function deleteMergedBranches(
   return failed.length ? `${deleted}, not ${failed.join(', ')}` : deleted
 }
 
-// Sync a stack with GitHub: fetch, rebase onto the trunk, push, and delete
-// the local branches of merged PRs. On the trunk, update the trunk only.
+// Sync the stack of this branch with GitHub: fetch, rebase onto the trunk,
+// push, and delete the local branches of merged PRs. Returns false when the
+// push failed.
+async function syncStack(row: Row): Promise<boolean> {
+  await checkout(row.exists ? row.name : row.stack!.top)
+  const out = await stackCommand(['sync', '--prune']).catch(explainRebaseError)
+  // gh stack sync does not force-push. After a rebase, it only warns.
+  return !/Push failed/.test(out)
+}
+
+// Sync one stack. On the trunk, update the trunk only.
 export async function sync(repo: Repo, row: Row): Promise<string> {
   if (row.kind === 'trunk') return updateTrunk(repo)
   if (!row.stack) throw new Error('sync works on stacks. Use r to rebase')
   await saveSnapshot(repo.gitDir, 'sync', row.stack.branches)
-  await checkout(row.exists ? row.name : row.stack.top)
-  const out = await stackCommand(['sync', '--prune']).catch(explainRebaseError)
-  // gh stack sync does not force-push. After a rebase, it only warns.
-  if (/Push failed/.test(out)) return 'synced, but the push failed: press p'
+  if (!(await syncStack(row))) return 'synced, but the push failed: press p'
   return 'synced the stack'
 }
 

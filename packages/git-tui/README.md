@@ -274,9 +274,11 @@ start.
 - `p` on a stack branch asks what to push. `enter` runs `gh stack push`: it
   pushes all the branches of the stack. `h` pushes only the branches from the
   bottom up to the selected branch, with
-  `git push --force-with-lease origin <branches>`. The branches above stay
-  local. `h` shows only when there are branches above. `p` on a normal branch
-  runs `git push --force-with-lease -u origin <branch>`. No PR is opened.
+  `git push --force-with-lease --force-if-includes --atomic origin <branches>`.
+  The branches above stay local. `h` shows only when there are branches above.
+  `p` on a normal branch runs
+  `git push --force-with-lease --force-if-includes -u origin <branch>`. No PR is
+  opened. See [Rejected pushes](#rejected-pushes).
 - `P` on a stack branch runs `gh stack submit --auto`. It pushes all the
   branches of the stack and opens the missing PRs as drafts. On a normal branch,
   see [New PRs](#new-prs).
@@ -298,6 +300,22 @@ start.
 
 `gh stack` commands act on the stack of the current branch. Thus the TUI checks
 out the selected branch before it runs them.
+
+## Rejected pushes
+
+When someone else pushed to a branch, `p` (for a normal branch, or with `h` for
+a stack) and `P` on a normal branch do not remove their commits. Git rejects the
+push, also after a fetch. The status line tells what to do:
+
+| Message                           | What to do                                      |
+| --------------------------------- | ----------------------------------------------- |
+| `origin/<branch> has new commits` | run `git pull --rebase` on the branch, then `p` |
+| `origin/<branch> changed`         | run `git fetch --prune`, then `p`               |
+
+With `h`, when git rejects one branch, it pushes no branch.
+
+`p` on a whole stack, `P` on a stack, and `S` use the push of `gh stack`. The
+checks above do not apply to them.
 
 ## Update and clean up
 
@@ -334,6 +352,9 @@ template of the repository when there is one. It follows the
 | `g`     | write the PR again                                     |
 | `↑ ↓`   | scroll a long description (the mouse wheel also works) |
 | `esc`   | cancel: nothing is pushed                              |
+
+When the push or `gh pr create` fails, the box opens again with the error. The
+text stays, so you can try again.
 
 When the AI fails, the box tells why. Then `enter` and `o` open the PR with the
 commit messages (`gh pr create --fill`). The keys do nothing for 0.4 seconds

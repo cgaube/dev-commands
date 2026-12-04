@@ -28,15 +28,29 @@ function wrap(text: string, width: number): string[] {
   return out
 }
 
-// The lines of the description, and how many show at a time.
-export function draftLayout(body: string, width: number, height: number) {
+// The lines of the description, and how many show at a time. An error above
+// the text leaves less room for them.
+export function draftLayout(
+  body: string,
+  width: number,
+  height: number,
+  error?: string,
+) {
   // The borders and the padding of the modal use 6 cells.
-  const lines = wrap(body, modalWidth(width, MAX_WIDTH) - 6)
+  const textWidth = modalWidth(width, MAX_WIDTH) - 6
+  const lines = wrap(body, textWidth)
+  // The error and the gap above it.
+  const errorRows = error ? wrap(error, textWidth).length + 1 : 0
   const rows = Math.max(
     body ? 3 : 0,
-    Math.min(lines.length, height - CHROME_ROWS - 2),
+    Math.min(lines.length, height - CHROME_ROWS - 2 - errorRows),
   )
-  return { lines, rows, maxOffset: Math.max(0, lines.length - rows) }
+  return {
+    lines,
+    rows,
+    errorRows,
+    maxOffset: Math.max(0, lines.length - rows),
+  }
 }
 
 // One line of Markdown, with the headings in bold.
@@ -87,13 +101,15 @@ export function DraftModal({
   onPress: (key: string) => void
 }) {
   const loading = !text && !error
-  const { lines, rows, maxOffset } = draftLayout(
+  const { lines, rows, errorRows, maxOffset } = draftLayout(
     text?.body ?? '',
     width,
     height,
+    error,
   )
   const at = Math.min(offset, maxOffset)
-  const shownRows = text ? rows : 1
+  // Without a text, the error or the activity line is the only content.
+  const shownRows = text ? rows + errorRows : 1
   return (
     <Modal
       severity={error ? 'warning' : 'info'}

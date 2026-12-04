@@ -786,7 +786,12 @@ export function App({
       // Wait for the answer. Then ignore the keys for a moment: a key press
       // meant for another window must not push or commit.
       if (prWriting || Date.now() - mode.readyAt < ARM_DELAY) return
-      const { maxOffset } = draftLayout(mode.text?.body ?? '', width, height)
+      const { maxOffset } = draftLayout(
+        mode.text?.body ?? '',
+        width,
+        height,
+        mode.error,
+      )
       const scroll = (delta: number) =>
         setMode({
           ...mode,
@@ -794,14 +799,25 @@ export function App({
         })
       const { target, text } = mode
       const submitPr = (draft: boolean) => {
-        if (!data || target.kind !== 'pr') return
+        // While an action runs, a new one does not start. Keep the box open.
+        if (!data || busy || target.kind !== 'pr') return
         setMode({ type: 'list' })
-        runAction(`pushing ${target.row.name}…`, () =>
-          actions.createPr(data.repo, target.row, {
-            text: text ?? null,
-            draft,
-          }),
-        )
+        runAction(`pushing ${target.row.name}…`, async () => {
+          try {
+            return await actions.createPr(data.repo, target.row, {
+              text: text ?? null,
+              draft,
+            })
+          } catch (error) {
+            // Show the box again: the user must not lose the text.
+            setMode({
+              ...mode,
+              error: error instanceof Error ? error.message : String(error),
+              readyAt: Date.now(),
+            })
+            throw error
+          }
+        })
       }
       switch (k) {
         case 'up':

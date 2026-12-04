@@ -82,6 +82,34 @@ export async function stackBranch(
   return `made a stack: ${row.name} → ${name}`
 }
 
+// A force push must not remove commits that the user did not get. The lease
+// alone only compares origin with the remote-tracking branch, so it passes
+// after any fetch. `--force-if-includes` also requires that the local branch
+// had the commits of the remote-tracking branch.
+const SAFE_FORCE = ['--force-with-lease', '--force-if-includes']
+
+// Replace the error of a rejected force push with one that tells what to do.
+function explainPushError(error: unknown): never {
+  const stderr =
+    error instanceof CommandError ? String((error.cause as any)?.stderr) : ''
+  const rejected = stderr.match(
+    /\[rejected\]\s+(\S+) -> (\S+) \((stale info|remote ref updated since checkout)\)/,
+  )
+  if (!rejected) throw error
+  const [, local, remote, reason] = rejected
+  // `stale info`: origin changed, and there was no fetch after. The branch
+  // can have new commits, or can be deleted.
+  throw new Error(
+    reason === 'stale info'
+      ? `not pushed: origin/${remote} changed. Run git fetch --prune`
+      : `not pushed: origin/${remote} has new commits. Run git pull --rebase on ${local}`,
+  )
+}
+
+async function forcePush(args: string[]): Promise<void> {
+  await run('git', ['push', ...SAFE_FORCE, ...args]).catch(explainPushError)
+}
+
 // Push the branch to origin, without a PR. An open PR gets the new commits.
 // For a stack, push all its branches (`gh stack push`, with a lease for each
 // branch).
@@ -99,7 +127,7 @@ export async function push(
   if (row.kind !== 'branch')
     throw new Error('push the default branch in a terminal')
   if (row.ahead === 0) throw new Error(`${row.name} has no commits to push`)
-  await run('git', ['push', '--force-with-lease', '-u', 'origin', row.name])
+  await forcePush(['-u', 'origin', row.name])
   await clearSnapshot(repo.gitDir)
   if (pr && pr.status !== 'merged' && pr.status !== 'closed') {
     return `pushed, PR #${pr.number} updated`
@@ -110,13 +138,14 @@ export async function push(
 // Push the branches of a stack from the bottom up to one branch. The
 // branches above it stay local. `names`: the branches to push, from the
 // bottom, without the merged ones. Each branch has its own lease, as with
-// gh stack push.
+// gh stack push. The push is atomic: when origin rejects one branch, no
+// branch is pushed.
 export async function pushStackUpTo(
   repo: Repo,
   names: string[],
 ): Promise<string> {
   if (!names.length) throw new Error('no branch to push')
-  await run('git', ['push', '--force-with-lease', 'origin', ...names])
+  await forcePush(['--atomic', 'origin', ...names])
   await clearSnapshot(repo.gitDir)
   const count = `${names.length} branch${names.length > 1 ? 'es' : ''}`
   return `pushed ${count} up to ${names.at(-1)}`
@@ -151,7 +180,7 @@ export async function createPr(
   { text, draft }: { text: PrText | null; draft: boolean },
 ): Promise<string> {
   if (row.kind !== 'branch') throw new Error('select a normal branch')
-  await run('git', ['push', '--force-with-lease', '-u', 'origin', row.name])
+  await forcePush(['-u', 'origin', row.name])
   await clearSnapshot(repo.gitDir)
   // The body goes through stdin: it can be long, and start with "-".
   const url = await run(

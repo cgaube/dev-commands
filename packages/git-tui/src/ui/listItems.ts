@@ -15,8 +15,8 @@ export type Item =
   | { type: 'row'; row: Row; key: string }
   | { type: 'fold'; fold: Fold; key: string }
 
-// A fold has at least this number of branches. One merged branch takes one
-// line anyway.
+// A fold of local branches has at least this number of branches. One merged
+// branch takes one line anyway.
 const MIN_FOLD = 2
 
 export function isMerged(row: Row, prs: PrMap | undefined): boolean {
@@ -48,7 +48,8 @@ export function sectionItems(
   }
   let run: Row[] = []
   const flush = () => {
-    if (run.length >= MIN_FOLD) {
+    // A branch that is no longer local has no actions: fold it also alone.
+    if (run.length >= MIN_FOLD || run.some((r) => !r.exists)) {
       const fold = { key: stackKey(run[0]), rows: run }
       items.push({ type: 'fold', fold, key: foldKey(fold.key) })
     } else {

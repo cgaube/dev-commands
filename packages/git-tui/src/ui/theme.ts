@@ -398,23 +398,31 @@ export function applyTheme(id: unknown): ThemeId {
 // Without this, that space has the terminal color and looks like a border.
 // The `terminal` theme resets the color (OSC 111). OpenTUI also resets it
 // when it stops. A terminal that does not know OSC 11 ignores it.
-// Reset the background color of the terminal also when the process ends in
-// an unusual way, for example after a crash.
 // Warp does not set the background with OSC 11: in a test, it made the
 // text black instead. So never send it there.
 const canSetBackground = process.env.TERM_PROGRAM !== 'WarpTerminal'
 
-process.on('exit', () => {
-  if (!canSetBackground) return
-  try {
-    writeSync(1, '\x1b]111\x1b\\')
-  } catch {
-    // Not a terminal.
-  }
-})
+// Reset the background color of the terminal also when the process ends in
+// an unusual way, for example after a crash. Register this only after a
+// paint: other commands, for example `--summary`, also load this module, and
+// their output must not contain an escape sequence.
+let resetsOnExit = false
+
+function resetOnExit() {
+  if (resetsOnExit) return
+  resetsOnExit = true
+  process.on('exit', () => {
+    try {
+      writeSync(1, '\x1b]111\x1b\\')
+    } catch {
+      // Not a terminal.
+    }
+  })
+}
 
 function paintTerminalBackground(id: ThemeId) {
   if (!canSetBackground) return
+  resetOnExit()
   const ST = '\x1b\\'
   let sequence = `\x1b]111${ST}`
   if (id !== 'terminal') {

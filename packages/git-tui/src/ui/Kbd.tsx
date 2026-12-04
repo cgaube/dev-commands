@@ -8,6 +8,7 @@ const CAP: Record<string, string> = {
   escape: 'esc',
   up: '↑',
   down: '↓',
+  ' ': 'space',
 }
 
 // A key, styled as a <kbd> key cap: the key on a light background, so that

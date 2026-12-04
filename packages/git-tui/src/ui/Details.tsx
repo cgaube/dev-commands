@@ -539,7 +539,11 @@ export function FoldDetails({
     <box flexDirection="column" paddingLeft={1} paddingRight={1} flexShrink={0}>
       <box flexDirection="row" height={1} gap={2}>
         <text flexGrow={1} flexShrink={1} wrapMode="none" truncate>
-          <strong fg={color.text}>{fold.rows.length} merged branches</strong>
+          <strong fg={color.text}>
+            {fold.rows.length === 1
+              ? '1 merged branch'
+              : `${fold.rows.length} merged branches`}
+          </strong>
         </text>
         <Pill text="merged" bg={color.magenta} />
       </box>

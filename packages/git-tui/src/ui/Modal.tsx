@@ -15,11 +15,61 @@ const STYLE: Record<Severity, { icon: string; fg: () => Color }> = {
 }
 
 // The widest that a modal can be, in cells.
-const MAX_WIDTH = 64
+const MAX_WIDTH = 80
 
 // The width of a modal in a terminal of this width.
 export function modalWidth(width: number, maxWidth = MAX_WIDTH): number {
   return Math.min(maxWidth, width - 4)
+}
+
+// The text of a question: one string, or a list that is easy to scan.
+export type ModalText =
+  | string
+  | {
+      // One line above the list.
+      intro?: string
+      bullets: string[]
+      // Dim text below the list, for example how to undo.
+      note?: string
+    }
+
+// The text of a question. A long bullet wraps below its own text, not below
+// its mark.
+export function ModalBody({ text }: { text: ModalText }) {
+  if (typeof text === 'string') {
+    return (
+      <text fg={color.text} wrapMode="word">
+        {text}
+      </text>
+    )
+  }
+  const { intro, bullets, note } = text
+  return (
+    <box flexDirection="column" gap={1}>
+      {intro ? (
+        <text fg={color.text} wrapMode="word">
+          {intro}
+        </text>
+      ) : null}
+      <box flexDirection="column">
+        {bullets.map((bullet) => (
+          <box key={bullet} flexDirection="row">
+            <text fg={color.accent} width={2} flexShrink={0}>
+              •
+            </text>
+            <text fg={color.text} wrapMode="word" flexGrow={1} flexShrink={1}>
+              {bullet}
+            </text>
+          </box>
+        ))}
+      </box>
+      {note ? (
+        <text fg={color.dim} wrapMode="word">
+          {note}
+        </text>
+      ) : null}
+    </box>
+  )
 }
 
 // A box in the middle of the screen, above the panes. The App dims the panes

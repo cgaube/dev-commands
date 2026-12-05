@@ -39,6 +39,19 @@ Options:
 - `--state <states...>` — override statuses to filter issues by (default:
   `"In Progress"`)
 
+### `open [key]`
+
+Show the Linear issue of the current git branch, then ask to open it in the
+browser. Pass a `key` to open another issue.
+
+Linear searches for the issue that matches the branch name. If it finds none,
+the key is read from the branch name, for example `ABC-123_fix-login`.
+
+```bash
+linear open
+linear open ABC-123
+```
+
 ## Requirements
 
 A Linear API key must be configured. Use the built-in config commands:

@@ -1,6 +1,7 @@
 // The actions of the TUI. Each action returns a short message for the status
 // bar, or throws an Error with one short line.
 
+import { urlOpener } from '#common/utils/openUrl'
 import { CommandError, gh, git, gitOrNull, run } from './data/exec'
 import type { RebaseState, Repo } from './data/git'
 import { listPrs, type Pr } from './data/github'
@@ -513,7 +514,6 @@ export async function openPr(pr: Pr | undefined): Promise<string> {
 
 // Open a link in the browser, for example the page of a CI check.
 export async function openUrl(url: string): Promise<string> {
-  const opener = process.platform === 'darwin' ? 'open' : 'xdg-open'
-  await run(opener, [url])
+  await run(urlOpener, [url])
   return `opened ${url}`
 }

@@ -39,6 +39,19 @@ Options:
 - `--state <states...>` — statuses to filter issues by (default:
   `"In Progress"`)
 
+### `open [key]`
+
+Show the Jira issue of the current git branch, then ask to open it in the
+browser. Pass a `key` to open another issue.
+
+The key is read from the branch name, for example `ABC-123_fix-login` or
+`feature/abc-123-fix-login`.
+
+```bash
+jira open
+jira open ABC-123
+```
+
 ## Requirements
 
 A Jira host, account email, and API token must be configured. The API token can

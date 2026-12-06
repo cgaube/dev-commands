@@ -1,4 +1,4 @@
-import { createCloudClient } from 'jira.js'
+import { createCloudClient, NotFoundError } from 'jira.js'
 import { getConfig } from '#src/config'
 import type { IssueFilters, NormalizedIssue } from '#src/types'
 
@@ -71,6 +71,30 @@ export async function getAssignedIssues(
     group: issue.fields?.project?.name,
     url: `https://${host}/browse/${issue.key}`,
   }))
+}
+
+export async function getIssue(
+  key: string,
+): Promise<NormalizedIssue | undefined> {
+  const { client, host } = await buildClient()
+
+  try {
+    const issue: any = await client.issues.getIssue({
+      issueIdOrKey: key,
+      fields: ['summary', 'status', 'project'],
+    })
+
+    return {
+      key: issue.key,
+      title: issue.fields?.summary ?? '',
+      state: issue.fields?.status?.name,
+      group: issue.fields?.project?.name,
+      url: `https://${host}/browse/${issue.key}`,
+    }
+  } catch (error) {
+    if (error instanceof NotFoundError) return undefined
+    throw error
+  }
 }
 
 export async function getCurrentUser() {

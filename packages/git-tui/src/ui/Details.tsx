@@ -1,12 +1,20 @@
+import { basename, dirname } from 'path'
 import { useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import type { Commit, Repo } from '#src/data/git'
+import { shortPath, type Commit, type Repo } from '#src/data/git'
 import type { Pr, Review } from '#src/data/github'
 import type { Row } from '#src/data/model'
 import type { Fold } from './listItems'
 import { HintBar } from './Kbd'
 import { commitsQuery, prCommitsQuery, type PrMap } from './query'
-import { age, checkIcon, color, prColor, type Color } from './theme'
+import {
+  age,
+  checkIcon,
+  color,
+  prColor,
+  WORKTREE_ICON,
+  type Color,
+} from './theme'
 
 // The most lines that one list in the pane shows.
 const MAX_CHECKS = 8
@@ -295,6 +303,26 @@ function PrSection({
   )
 }
 
+// The other worktree that has the branch checked out: its folder name on
+// the first line, and the folder that holds it on the second line. A worktree
+// path is often long, and the line cuts its end.
+function WorktreeField({ path }: { path: string }) {
+  return (
+    <>
+      <Field label="worktree">
+        <span fg={color.cyan}>
+          {WORKTREE_ICON} {basename(path)}
+        </span>
+      </Field>
+      <box paddingLeft={LABEL_WIDTH}>
+        <text fg={color.dim} wrapMode="none" truncate>
+          in {shortPath(dirname(path))}
+        </text>
+      </box>
+    </>
+  )
+}
+
 function LocalSection({
   row,
   repo,
@@ -306,19 +334,23 @@ function LocalSection({
 }) {
   const notes: Array<[string, Color]> = []
   if (!row.exists) notes.push(['deleted locally (merged)', color.dim])
-  if (row.unpushed) notes.push([`⇡ ${row.unpushed} to push`, color.cyan])
-  if (row.unpulled) notes.push([`⇣ ${row.unpulled} to pull`, color.magenta])
-  if (row.kind !== 'trunk' && row.behind && !merged) {
+  if (row.rewritten) {
     notes.push([
-      `⚠ ${row.parent} has ${row.behind} new commits: press r`,
-      color.yellow,
+      `↻ origin was force-pushed: your ${row.unpushed} commits are its old version. Press f`,
+      color.magenta,
     ])
+  } else {
+    if (row.unpushed) notes.push([`⇡ ${row.unpushed} to push`, color.cyan])
+    if (row.unpulled) notes.push([`⇣ ${row.unpulled} to pull`, color.magenta])
   }
+  // The rebase needs an action from the user: it has its own line.
+  const needsRebase = row.kind !== 'trunk' && row.behind > 0 && !merged
   if (row.exists && !row.hasRemote && row.kind !== 'trunk' && !merged) {
     notes.push(['not pushed yet', color.dim])
   }
   const changed = row.isCurrent ? repo.changes : []
-  if (!notes.length && !changed.length) return null
+  if (!notes.length && !needsRebase && !changed.length && !row.worktree)
+    return null
   return (
     <>
       <Heading>Local</Heading>
@@ -332,6 +364,14 @@ function LocalSection({
           ))}
         </Field>
       )}
+      {needsRebase && (
+        <Field label="rebase">
+          <span fg={color.yellow}>
+            ⚠ {row.parent} has {row.behind} new commits: press r
+          </span>
+        </Field>
+      )}
+      {row.worktree && <WorktreeField path={row.worktree} />}
       {changed.length > 0 && (
         <Field label="changes">
           <span fg={color.yellow}>

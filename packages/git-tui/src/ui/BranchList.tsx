@@ -1,8 +1,10 @@
+import { basename } from 'path'
 import { useRef, useState } from 'react'
 import { MouseButton, type MouseEvent } from '@opentui/core'
 import type { Pr } from '#src/data/github'
+import { worktreeName } from '#src/data/git'
 import type { Row, Section } from '#src/data/model'
-import { age, ciIcon, color, prColor, type Color } from './theme'
+import { age, ciIcon, color, prColor, WORKTREE_ICON, type Color } from './theme'
 import { foldKey, needsSync, sectionItems, type Fold } from './listItems'
 import type { PrMap } from './query'
 
@@ -100,8 +102,12 @@ function Badges({
     // A merged branch is done. Its push and rebase state do not matter.
     if (row.ahead) parts.push([`+${row.ahead}`, dim])
     if (row.behind) parts.push([`⚠ rebase`, color.yellow])
-    if (row.unpushed) parts.push([`⇡${row.unpushed}`, color.cyan])
-    if (row.unpulled) parts.push([`⇣${row.unpulled}`, color.magenta])
+    // After a force-push of origin, the commits to push are old ones.
+    if (row.rewritten) parts.push(['↻ force-pushed', color.magenta])
+    else {
+      if (row.unpushed) parts.push([`⇡${row.unpushed}`, color.cyan])
+      if (row.unpulled) parts.push([`⇣${row.unpulled}`, color.magenta])
+    }
     if (row.upstreamGone) parts.push(['gone', dim])
     else if (!row.hasRemote) parts.push(['local', dim])
   }
@@ -122,6 +128,27 @@ function Badges({
   )
 }
 
+// The words of a name, for example `cg/fix-typo` → `cg-fix-typo`.
+const words = (name: string) =>
+  name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+
+// The worktree to show after the branch name. Null when the folder name
+// already tells the branch, for example `repo-fix-typo` or `.worktrees/fix-typo`
+// for `cg/fix-typo`: the dot is then sufficient. The details pane always shows
+// the path.
+function worktreeLabel(row: Row): string | null {
+  if (!row.worktree) return null
+  const folder = words(basename(row.worktree))
+  // Compare without the prefix of the branch (`cg/`): folder names often do
+  // not have it.
+  const branch = words(row.name.split('/').at(-1)!)
+  if (folder === branch || folder.endsWith(`-${branch}`)) return null
+  return worktreeName(row.worktree)
+}
+
 // Two clicks on the same row within this time are a double-click.
 const DOUBLE_CLICK_MS = 400
 
@@ -129,11 +156,14 @@ const DOUBLE_CLICK_MS = 400
 // The icon of a branch. Merged comes before current: a merged PR on the
 // current branch must show. Then the ✓ is green, the color of the current
 // branch.
+// WORKTREE_ICON: another worktree has the branch checked out. It is a shape, not only
+// a color: in some themes, cyan and green look almost the same.
 function dot(row: Row, merged: boolean): { icon: string; fg: Color } {
   if (merged && row.kind !== 'trunk')
     return { icon: '✓', fg: row.isCurrent ? color.green : color.magenta }
   if (row.isCurrent) return { icon: '●', fg: color.green }
   if (row.kind === 'trunk') return { icon: '◆', fg: color.accent }
+  if (row.worktree) return { icon: WORKTREE_ICON, fg: color.cyan }
   if (!row.exists) return { icon: '·', fg: color.dim }
   return { icon: '○', fg: row.stack ? color.accent : color.dim }
 }
@@ -159,6 +189,7 @@ function RowLine({
   const dimmed = merged || !row.exists
   const dim = selected ? color.text : color.dim
   const { icon, fg } = dot(row, merged)
+  const label = worktreeLabel(row)
   // Only a stack branch has a position. The other names start right after
   // the dot.
   // The positions of a stack have the same width, so that the names of the
@@ -190,6 +221,7 @@ function RowLine({
             row.name
           )}
         </span>
+        {label && <span fg={dim}> in {label}</span>}
       </text>
       <Badges
         row={row}

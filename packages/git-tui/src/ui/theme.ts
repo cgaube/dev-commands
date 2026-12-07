@@ -484,3 +484,19 @@ export function age(seconds: number | null): string {
   if (diff < 86400 * 60) return `${Math.floor(diff / 86400)}d`
   return `${Math.floor(diff / (86400 * 30))}mo`
 }
+
+// The icons of the Nerd Fonts. `cod-worktree` (Codicons) is recent: older
+// Nerd Fonts do not have it.
+export const WORKTREE_ICON = '\uEC7E'
+// `oct-git_branch`.
+export const BRANCH_ICON = '\uF418'
+// `oct-cloud`: a branch on origin.
+export const REMOTE_ICON = '\uF4AC'
+// `oct-info`.
+export const INFO_ICON = '\uF449'
+// `oct-file`.
+export const FILE_ICON = '\uF4A5'
+// `oct-stack`.
+export const STACK_ICON = '\uF51E'
+// `oct-trash`.
+export const TRASH_ICON = '\uF48E'

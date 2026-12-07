@@ -12,6 +12,7 @@ import * as actions from '#src/actions'
 import { autoResolve } from '#src/autoResolve'
 import type { AgentRun } from '#src/claude'
 import { saveTheme } from '#src/config'
+import { inOtherWorktree, shortPath, worktreeName } from '#src/data/git'
 import type { Model, Row } from '#src/data/model'
 import { AgentPanel, type AgentState } from './AgentPanel'
 import { BranchList } from './BranchList'
@@ -31,7 +32,13 @@ import {
 } from './listItems'
 import { Activity, spinnerAt, useFrame } from './Activity'
 import { HintBar, hintsWidth, type HintItem } from './Kbd'
-import { Modal, ModalBody, type Severity, type ModalText } from './Modal'
+import {
+  Modal,
+  ModalBody,
+  type ModalRow,
+  type ModalText,
+  type Severity,
+} from './Modal'
 import { PickModal, type PickItem } from './PickModal'
 import { DraftModal, draftLayout } from './DraftModal'
 import { editText } from './editor'
@@ -39,7 +46,19 @@ import type { AIProvider } from '#common/ai'
 import { generateCommitMessage } from '#src/commitMessage'
 import { generatePrText, splitText, type PrText } from '#src/prDescription'
 import { keys, modelQuery, prsQuery, queryClient, type PrMap } from './query'
-import { applyTheme, color, THEME_IDS, themeLabel, type ThemeId } from './theme'
+import {
+  applyTheme,
+  BRANCH_ICON,
+  color,
+  FILE_ICON,
+  STACK_ICON,
+  TRASH_ICON,
+  REMOTE_ICON,
+  THEME_IDS,
+  themeLabel,
+  WORKTREE_ICON,
+  type ThemeId,
+} from './theme'
 import { ThemePicker } from './ThemePicker'
 import { useGitWatch } from './useGitWatch'
 
@@ -93,6 +112,13 @@ type Mode =
     }
 
 type PickMode = Extract<Mode, { type: 'pick' }>
+
+// The button color of the answers of a question, from its severity.
+const TONE: Record<Severity, HintItem['tone']> = {
+  info: undefined,
+  warning: 'warning',
+  error: 'danger',
+}
 
 // `working`: an action or a reload runs. The status line animates it.
 type Status = {
@@ -197,6 +223,15 @@ function hints(
   // An open fold: z folds the merged branches again.
   const refold =
     row.stack && open.has(row.stack.branches[0]) ? [h('z', 'fold merged')] : []
+  // New commits on origin (from the last fetch): f gets them. f also works
+  // without them: it fetches first.
+  const pull = !local
+    ? []
+    : row.rewritten
+      ? [h('f', 'take force-push')]
+      : row.unpulled
+        ? [h('f', `pull ⇣${row.unpulled}`)]
+        : []
   // Changes on the current branch: C commits them.
   const commit =
     row.isCurrent && model.repo.changedFiles ? [h('C', 'commit')] : []
@@ -213,6 +248,7 @@ function hints(
   }
   if (row.stack) {
     return [
+      ...pull,
       ...commit,
       h('s', 'add on top'),
       ...(local ? [h('p', 'push'), h('P', 'submit PRs')] : []),
@@ -224,6 +260,7 @@ function hints(
   const pr = prs?.[row.name]
   const openPr = pr && pr.status !== 'merged' && pr.status !== 'closed'
   return [
+    ...pull,
     ...commit,
     h('p', 'push'),
     ...(openPr ? [] : [h('P', 'create PR')]),
@@ -531,8 +568,12 @@ export function App({
       severity: 'warning',
       title: `Undo the last ${undo.label}`,
       text: {
-        intro: `Move these branches back to where they were before the ${undo.label}:`,
-        bullets: Object.keys(undo.branches),
+        intro: `Move back to where they were before the ${undo.label}:`,
+        rows: Object.keys(undo.branches).map((name) => ({
+          icon: BRANCH_ICON,
+          name,
+          kind: 'moves back',
+        })),
         note: `When the ${undo.label} was pushed, push again after the undo.`,
       },
       choices: {
@@ -583,17 +624,43 @@ export function App({
         }
       })
     const choices: Record<string, { label: string; run: () => void }> = {
-      y: { label: 'local', run: del(false, false) },
+      y: { label: 'delete', run: del(false, false) },
     }
     if (target.hasRemote)
-      choices.a = { label: 'local + origin', run: del(false, true) }
+      choices.a = { label: '+ origin', run: del(false, true) }
+    // One row for each thing that goes. Git does not delete a branch that a
+    // worktree has checked out: the worktree goes with the branch.
+    const rows: ModalRow[] = [
+      { icon: BRANCH_ICON, name: target.name, kind: 'branch' },
+    ]
+    if (target.worktree) {
+      rows.push({
+        icon: WORKTREE_ICON,
+        iconFg: color.cyan,
+        name: basename(target.worktree),
+        kind: 'worktree',
+        detail: shortPath(dirname(target.worktree)),
+      })
+    }
+    if (target.hasRemote) {
+      rows.push({
+        icon: REMOTE_ICON,
+        iconFg: color.dim,
+        name: `origin/${target.name}`,
+        kind: 'with a',
+      })
+    }
     setMode({
       type: 'confirm',
       severity: 'error',
       title: 'Delete branch',
-      text: target.hasRemote
-        ? `Delete ${target.name}? Press a to also delete origin/${target.name}.`
-        : `Delete ${target.name}?`,
+      text: {
+        intro: 'This deletes:',
+        rows,
+        note: target.worktree
+          ? 'Git stops if the worktree has changes.'
+          : undefined,
+      },
       choices,
     })
   }
@@ -641,28 +708,31 @@ export function App({
       run: () =>
         runAction('pushing the stack…', () => actions.push(repo, sel, pr)),
     }
-    const bullets = [
-      'Push all the branches of the stack to origin, with a lease for each one',
-      'No PR is opened',
+    // The branches, top first, as the list shows them. With h, the
+    // branches above the selected one stay local.
+    const stack = sel.stack
+    const row = (name: string, kind: string): ModalRow => ({
+      icon: BRANCH_ICON,
+      name: `${stack.branches.indexOf(name) + 1} ${name}`,
+      kind,
+    })
+    const rows = [
+      ...above.toReversed().map((name) => row(name, 'push · local with h')),
+      ...upTo.toReversed().map((name) => row(name, 'push')),
     ]
-    const note = 'Runs gh stack push.'
+    const text = {
+      intro: 'This pushes to origin:',
+      rows,
+      note: 'Runs gh stack push, with a lease for each branch. No PR is opened.',
+    }
     if (!above.length) {
-      return confirm('Push stack', { bullets, note }, 'push', whole.run)
+      return confirm('Push stack', text, 'push', whole.run)
     }
     setMode({
       type: 'confirm',
       severity: 'info',
       title: 'Push stack',
-      text: {
-        bullets: [
-          ...bullets,
-          `Press h to push only up to ${sel.name}: ${upTo.join(', ')}`,
-          above.length === 1
-            ? `With h, ${above[0]} stays local`
-            : `With h, the ${above.length} branches above stay local`,
-        ],
-        note,
-      },
+      text,
       choices: {
         return: whole,
         h: {
@@ -681,12 +751,17 @@ export function App({
     if (!data) return
     const repo = data.repo
     const main = repo.defaultBranch
+    const worktree = actions.checkedOutIn(repo, main)
+    const where =
+      worktree && worktree !== repo.worktree
+        ? ` in worktree ${worktreeName(worktree)}`
+        : ''
     confirm(
       `Update ${main}`,
       {
         bullets: [
           'Fetch origin, and prune the deleted remote branches',
-          `Fast-forward ${main}`,
+          `Fast-forward ${main}${where}`,
           'Look for merged stacks and branches',
         ],
         note: 'You choose what to clean up before anything is synced or deleted.',
@@ -708,11 +783,29 @@ export function App({
   const pickCleanup = ({ items, prs }: actions.CleanupPlan) => {
     const choices = items.map((item): PickItem => {
       if (item.type === 'branch') {
-        const { name, how } = item.branch
+        const { name, how, worktree } = item.branch
         return {
           id: `branch:${name}`,
+          icon: worktree ? WORKTREE_ICON : BRANCH_ICON,
+          iconFg: worktree ? color.cyan : undefined,
           label: name,
           note: how === 'squashed' ? 'delete (squash-merged)' : 'delete',
+          // Removing a worktree deletes its folder, also the ignored files
+          // (for example .env). Let the user check it.
+          details: worktree
+            ? [`remove worktree ${worktreeName(worktree)}: ${worktree}`]
+            : undefined,
+          checked: !worktree,
+        }
+      }
+      if (item.type === 'prune') {
+        return {
+          id: 'prune',
+          icon: TRASH_ICON,
+          iconFg: color.dim,
+          label: 'deleted worktrees',
+          note: 'prune',
+          details: item.worktrees.map((path) => `forget ${path}`),
           checked: true,
         }
       }
@@ -722,6 +815,7 @@ export function App({
       if (item.remove) details.push('remove the stack (it stays on GitHub)')
       return {
         id: `stack:${item.key}`,
+        icon: STACK_ICON,
         label: item.title,
         note: item.deletes.length ? 'sync' : undefined,
         details,
@@ -1017,7 +1111,16 @@ export function App({
           if (!repo.conflicts.length) return
           return confirm(
             'Fix with Claude',
-            `Claude edits ${repo.conflicts.join(', ')} to fix the conflicts, then continues the rebase. Press u after to undo it.`,
+            {
+              intro: 'Claude fixes the conflicts in:',
+              rows: repo.conflicts.map((file) => ({
+                icon: FILE_ICON,
+                iconFg: color.yellow,
+                name: file,
+                kind: 'conflict',
+              })),
+              note: 'Then the rebase continues. Press u after to undo it.',
+            },
             'fix',
             startAutoResolve,
           )
@@ -1082,7 +1185,7 @@ export function App({
     }
     // These keys act on the branch itself. Ignore them for a branch that does
     // not exist locally: the footer does not show them.
-    if (!sel.exists && ['return', 'p', 'P', 'r'].includes(k)) return
+    if (!sel.exists && ['return', 'p', 'P', 'r', 'f'].includes(k)) return
     switch (k) {
       case 'return':
         if (sel.isCurrent)
@@ -1090,13 +1193,19 @@ export function App({
             text: `already on ${sel.name}`,
             variant: 'info',
           })
+        // Git does not check out a branch that another worktree has.
+        if (sel.worktree)
+          return setStatus({
+            text: inOtherWorktree(sel.name, sel.worktree),
+            variant: 'error',
+          })
         return confirm(
           'Check out branch',
           `Check out ${sel.name}. The changes that are not committed come with you. Git stops when they conflict.`,
           'check out',
           () =>
             runAction(`checking out ${sel.name}…`, () =>
-              actions.checkoutBranch(sel),
+              actions.checkoutBranch(repo, sel),
             ),
         )
       case 'C':
@@ -1224,6 +1333,37 @@ export function App({
           'sync',
           () => runAction('syncing…', () => actions.sync(repo, sel)),
         )
+      case 'f': {
+        if (sel.kind === 'trunk') return confirmUpdateTrunk()
+        const worktree = actions.checkedOutIn(repo, sel.name)
+        const where =
+          worktree && worktree !== repo.worktree
+            ? ` in worktree ${worktreeName(worktree)}`
+            : ''
+        return confirm(
+          'Pull branch',
+          sel.rewritten
+            ? {
+                intro: `origin/${sel.name} was force-pushed, for example after a rebase.`,
+                bullets: [
+                  `Fetch ${sel.name} from origin`,
+                  `Move ${sel.name} to the new origin/${sel.name}${where}`,
+                  `Its ${sel.unpushed} old commits were all on origin before: you lose no work of your own`,
+                ],
+                note: 'Git stops when the changes that are not committed conflict.',
+              }
+            : {
+                bullets: [
+                  `Fetch ${sel.name} from origin`,
+                  `Fast-forward ${sel.name}${where}`,
+                ],
+                note: 'Git stops when both have new commits, or when the changes that are not committed conflict.',
+              },
+          'pull',
+          () =>
+            runAction(`pulling ${sel.name}…`, () => actions.pull(repo, sel)),
+        )
+      }
       case 'r':
         return confirm(
           sel.stack ? 'Rebase stack' : 'Rebase branch',
@@ -1276,6 +1416,12 @@ export function App({
         if (sel.kind !== 'branch')
           return setStatus({
             text: 'the default branch cannot be deleted',
+            variant: 'error',
+          })
+        // Git cannot remove the main worktree.
+        if (sel.worktree && sel.worktree === repo.worktrees[0]?.path)
+          return setStatus({
+            text: `${inOtherWorktree(sel.name, sel.worktree)}. Check out another branch there`,
             variant: 'error',
           })
         return confirmDelete(sel)
@@ -1419,6 +1565,11 @@ export function App({
   const bodyHeight = height - HEADER_HEIGHT - footerHeight - MARGIN
   const listHeight = (narrow ? Math.floor(bodyHeight / 2) : bodyHeight) - 2
   const repoName = basename(dirname(data.repo.commonDir))
+  // A linked worktree shows its name after the repository name.
+  const worktree =
+    data.repo.gitDir === data.repo.commonDir
+      ? null
+      : worktreeName(data.repo.worktree)
   const statusColor = {
     working: color.dim,
     info: color.dim,
@@ -1439,6 +1590,7 @@ export function App({
       <box flexDirection="column" flexGrow={1} opacity={modalOpen ? DIMMED : 1}>
         <Header
           repoName={repoName}
+          worktree={worktree}
           model={data}
           frame={frame}
           prsUpdatedAt={prs.dataUpdatedAt}
@@ -1647,7 +1799,7 @@ export function App({
           hints={[
             { key: ' ', label: 'toggle' },
             { key: 'a', label: 'all / none' },
-            { key: 'y', label: 'run' },
+            { key: 'y', label: 'run', tone: 'warning' },
             { key: 'escape', label: 'cancel' },
           ]}
           onPress={handleKey}
@@ -1661,9 +1813,12 @@ export function App({
           width={width}
           height={height}
           hints={[
+            // In a question with a risk, the answers are buttons in the
+            // color of the risk. Cancel stays plain.
             ...Object.entries(mode.choices).map(([key, c]) => ({
               key,
               label: c.label,
+              tone: TONE[mode.severity],
             })),
             { key: 'escape', label: 'cancel' },
           ]}

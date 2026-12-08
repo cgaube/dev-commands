@@ -15,6 +15,7 @@ const KEYS: Array<[string[], string] | string> = [
   [['C'], 'commit the changes: AI writes the message'],
   [['p'], 'push to origin, no PR (stack: all, or up to here)'],
   [['P'], 'create a PR: AI writes it (stack: gh stack submit)'],
+  [['f'], 'pull: fast-forward from origin (also in a worktree)'],
   [['r'], 'rebase onto the parent, no push'],
   [['e'], 'in the PR or commit preview: edit in $EDITOR'],
   [['S'], 'sync the stack (trunk: update, clean up merged)'],

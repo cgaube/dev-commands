@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import type { Model } from '#src/data/model'
 import { Activity } from './Activity'
 import { Kbd } from './Kbd'
-import { age, color } from './theme'
+import { age, color, WORKTREE_ICON } from './theme'
 
 // The rows that the header uses: the bar, and an empty row below it.
 export const HEADER_HEIGHT = 2
@@ -51,6 +51,7 @@ function ThemeButton({
 // the state of the PR data and the theme on the right.
 export function Header({
   repoName,
+  worktree,
   model,
   frame,
   prsUpdatedAt,
@@ -60,6 +61,9 @@ export function Header({
   onTheme,
 }: {
   repoName: string
+  // The name of this worktree when it is a linked worktree. Null in the main
+  // worktree.
+  worktree: string | null
   model: Model
   // The animation frame. See Activity.
   frame: number
@@ -104,6 +108,12 @@ export function Header({
       >
         <text flexShrink={0}>
           <strong fg={color.accent}>{repoName}</strong>
+          {worktree && (
+            <span fg={color.cyan}>
+              {' '}
+              {WORKTREE_ICON} {worktree}
+            </span>
+          )}
         </text>
         <text flexShrink={1} wrapMode="none" truncate>
           <span fg={color.dim}>on </span>

@@ -1,11 +1,14 @@
 import type { HintItem } from './Kbd'
 import { Modal } from './Modal'
-import { color } from './theme'
+import { color, type Color } from './theme'
 
 export type PickItem = {
   id: string
+  // The kind of the item, for example a branch or a stack.
+  icon: string
+  iconFg?: Color
   label: string
-  // Dim text after the label.
+  // What happens to the item, dim on the right.
   note?: string
   // Dim lines below the label: what happens to this item.
   details?: string[]
@@ -83,18 +86,30 @@ export function PickModal({
             onMouseDown={() => onToggle(index)}
           >
             {detail === null ? (
-              <text wrapMode="none" truncate>
-                <span fg={item.checked ? color.accent : color.dim}>
-                  {item.checked ? ' [x] ' : ' [ ] '}
-                </span>
-                <span fg={item.checked ? color.text : color.dim}>
-                  {item.label}
-                </span>
+              <box flexDirection="row" gap={2} paddingRight={1}>
+                <text flexGrow={1} flexShrink={1} wrapMode="none" truncate>
+                  <span fg={item.checked ? color.accent : color.dim}>
+                    {item.checked ? ' [x] ' : ' [ ] '}
+                  </span>
+                  <span
+                    fg={
+                      item.checked ? (item.iconFg ?? color.accent) : color.dim
+                    }
+                  >
+                    {item.icon}
+                  </span>
+                  <span fg={item.checked ? color.text : color.dim}>
+                    {` ${item.label}`}
+                  </span>
+                </text>
                 {item.note ? (
-                  <span fg={color.dim}>{`  ${item.note}`}</span>
+                  <text flexShrink={0} fg={color.dim}>
+                    {item.note}
+                  </text>
                 ) : null}
-              </text>
+              </box>
             ) : (
+              // Below the label: the checkbox and the icon are 7 cells.
               <text fg={color.dim} wrapMode="none" truncate>
                 {`       ${detail}`}
               </text>

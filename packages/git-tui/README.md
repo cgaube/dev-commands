@@ -51,7 +51,8 @@ and the default branch is at the bottom, because all work starts from it.
   header to the last branch.
 - The dot shows the state of each branch: `●` the current branch, `○` an open
   branch, `✓` a merged branch (green when it is the current branch), `·` a
-  branch that does not exist locally, `◆` the default branch.
+  branch that does not exist locally, `◆` the default branch, `` a branch that
+  another worktree has checked out (see [Worktrees](#worktrees)).
 - Two or more merged branches of a stack fold into one line, for example
   `✓ 1–3 merged ▸`. Press `enter` or click the line to open it. Press `z` on a
   branch of the stack to fold them again. A single merged branch also folds when
@@ -77,20 +78,21 @@ made on another trunk shows the trunk in its header, for example
 
 ### Badges
 
-| Badge        | Meaning                                          |
-| ------------ | ------------------------------------------------ |
-| `●` (left)   | the current branch                               |
-| `◆`          | the default branch                               |
-| `✎N`         | N files with changes that are not committed      |
-| `+N`         | N commits after the parent                       |
-| `⚠ rebase`   | the parent has new commits. Press `r` or `S`     |
-| `⇡N` / `⇣N`  | N commits to push / to pull                      |
-| `local`      | the branch is not on origin                      |
-| `gone`       | the branch was on origin, and origin deleted it  |
-| `deleted`    | a stack branch that is not local, and not merged |
-| `#N status`  | the PR number and its status                     |
-| `✓ ✗ ●`      | CI passed / failed / running                     |
-| `5m` (right) | the time since the last commit                   |
+| Badge            | Meaning                                                                |
+| ---------------- | ---------------------------------------------------------------------- |
+| `●` (left)       | the current branch                                                     |
+| `◆`              | the default branch                                                     |
+| `✎N`             | N files with changes that are not committed                            |
+| `+N`             | N commits after the parent                                             |
+| `⚠ rebase`       | the parent has new commits. Press `r` or `S`                           |
+| `⇡N` / `⇣N`      | N commits to push / to pull                                            |
+| `local`          | the branch is not on origin                                            |
+| `gone`           | the branch was on origin, and origin deleted it                        |
+| `↻ force-pushed` | origin was force-pushed, and the branch has its old version. Press `f` |
+| `deleted`        | a stack branch that is not local, and not merged                       |
+| `#N status`      | the PR number and its status                                           |
+| `✓ ✗ ●`          | CI passed / failed / running                                           |
+| `5m` (right)     | the time since the last commit                                         |
 
 The PR status is one of: `draft`, `review`, `approved`, `ready`, `changes` (a
 reviewer requested changes), `behind`, `conflicts`, `merged`, `closed`.
@@ -145,6 +147,7 @@ When the terminal is less than 100 columns wide, the pane goes below the list.
 | `C`           | commit the changes of the current branch      |
 | `p`           | push to origin, no PR (stack: all, or up to)  |
 | `P`           | create a PR (stack: `gh stack submit`)        |
+| `f`           | pull: fast-forward the branch from origin     |
 | `r`           | rebase onto the parent, without a push        |
 | `S`           | sync the stack; on `main`: update, clean up   |
 | `o`           | open the PR in the browser                    |
@@ -324,14 +327,16 @@ checks above do not apply to them.
 Press `S` on the default branch. The TUI:
 
 1. Fetches origin with `--prune`, and fast-forwards the default branch. When it
-   has local commits, it stops.
+   has local commits, it stops. When another worktree has the default branch
+   checked out, the fast-forward occurs in that worktree.
 2. Reads the PRs of the stack branches from GitHub, and looks for local branches
    whose work is in the default branch: merged, or squash-merged (the check of
    `git delete-squashed-branches` from git-extras, without git-extras).
 3. Shows a list of what it can clean up. Nothing is synced or deleted yet.
 
-All the items are checked. Press `space` to check or uncheck one, `a` for all or
-none, `y` to run the checked items, and `esc` to cancel. The list has:
+All the items are checked, except the worktrees to remove. Press `space` to
+check or uncheck one, `a` for all or none, `y` to run the checked items, and
+`esc` to cancel. The list has:
 
 - **Stacks with merged branches:** `gh stack sync --prune`. It deletes the
   merged branches, rebases the others, and pushes them. A stack is one item:
@@ -340,7 +345,14 @@ none, `y` to run the checked items, and `esc` to cancel. The list has:
   GitHub.
 - **Finished stacks:** stacks of which all the branches are merged and no longer
   local. They are removed.
-- **Merged branches:** normal branches, deleted.
+- **Merged branches:** normal branches, deleted. When a linked worktree has the
+  branch checked out, the item also removes that worktree
+  (`git worktree remove`). This item is not checked: the removal deletes the
+  folder of the worktree, also its ignored files (for example `.env`). Git does
+  not remove a worktree that has changes or files that are not tracked. Then the
+  branch stays.
+- **Deleted worktrees:** worktrees whose folder you deleted.
+  `git worktree prune` removes their data, and their branches are free again.
 
 After the syncs, the TUI checks out your branch again, or the default branch
 when a sync deleted yours. When a stack fails, the others continue, and the
@@ -348,8 +360,48 @@ status line tells which one failed. A rebase that stays in progress stops all:
 fix it first. `u` undoes the rebases of all the synced stacks.
 
 The cleanup never deletes a stack branch, the current branch, or a branch that
-another worktree uses: `gh stack` must delete stack branches, or the stack
-breaks. It deletes local branches only, not the branches on origin.
+the main worktree has checked out: `gh stack` must delete stack branches, or the
+stack breaks. It deletes local branches only, not the branches on origin.
+
+## Worktrees
+
+Git does not let two worktrees check out the same branch. The TUI shows where
+each branch is checked out, and stops before git refuses:
+
+- In a linked worktree, the header shows its name after the repository name, for
+  example `dev-commands  wt-feat`.
+- A branch that another worktree has checked out has the `` dot. When the
+  folder name of the worktree does not tell the branch, the name of the worktree
+  follows the branch name, for example ` feat in wt-review`. The details pane
+  shows the path of the worktree.
+- `return` on such a branch does not check it out. The status line tells which
+  worktree has it.
+- `d` on such a branch also removes its worktree (`git worktree remove`): git
+  does not delete a branch that a worktree has checked out. The question shows
+  the path of the worktree. The removal deletes the folder, also its ignored
+  files (for example `.env`). Git stops when the worktree has changes or files
+  that are not tracked: then nothing is deleted. When the branch is not merged,
+  the TUI asks before it removes the worktree. `d` does not remove the main
+  worktree: check out another branch there.
+- `r` and `S` on a stack stop before they start when another worktree has a
+  branch of the stack: the rebase checks out each branch. `r` on a normal branch
+  also stops. `u` stops for the same reason: it moves the branches.
+- `p`, `P` and `S` on a stack stay on the current branch when it is in the
+  stack. If not, they check out the selected branch, or another branch of the
+  stack that no other worktree has.
+- `f` pulls the new commits of a branch from origin, for example the commits
+  that a review tool pushed. It fetches the branch, then fast-forwards it. When
+  a worktree has the branch checked out, the fast-forward occurs in that
+  worktree, so its files change with the branch. When the local branch and
+  origin both have new commits, nothing changes: rebase in a terminal. The
+  exception is a force-push of origin, for example when the PR author rebased:
+  when all the local commits were on origin before (the reflog of the origin
+  branch tells it), the branch shows `↻ force-pushed`, and `f` moves it to the
+  new origin with `git reset --keep`. You lose no work of your own. `p` stops on
+  such a branch: the push would remove the new commits of origin. The key shows
+  as `f pull ⇣N` when origin has N new commits.
+- `S` on the default branch updates it also when another worktree has it checked
+  out: see [Update and clean up](#update-and-clean-up).
 
 ## New PRs
 

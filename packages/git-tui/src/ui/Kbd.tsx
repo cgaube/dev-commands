@@ -31,6 +31,9 @@ export type HintItem = {
   label: string
   // False for a hint that only informs, for example "enter" in a prompt.
   clickable?: boolean
+  // A choice with a risk shows as a button in the color of the risk:
+  // `warning` (yellow) can be undone, `danger` (red) can lose work.
+  tone?: 'warning' | 'danger'
 }
 
 // One key cap and its label. A click on it acts as the key press. The label
@@ -44,6 +47,23 @@ function Hint({
 }) {
   const [hover, setHover] = useState(false)
   const clickable = !!onPress && item.clickable !== false
+  const label = hover ? <u>{item.label}</u> : item.label
+  if (item.tone) {
+    const bg = item.tone === 'danger' ? color.red : color.yellow
+    return (
+      <text
+        flexShrink={0}
+        onMouseDown={clickable ? () => onPress(item.key) : undefined}
+        onMouseOver={clickable ? () => setHover(true) : undefined}
+        onMouseOut={clickable ? () => setHover(false) : undefined}
+      >
+        <span fg={color.keyFg} bg={bg}>
+          <strong>{` ${CAP[item.key] ?? item.key} `}</strong>
+          {label}{' '}
+        </span>
+      </text>
+    )
+  }
   return (
     <text
       flexShrink={0}
@@ -52,10 +72,7 @@ function Hint({
       onMouseOut={clickable ? () => setHover(false) : undefined}
     >
       <Kbd k={item.key} />
-      <span fg={hover ? color.text : color.dim}>
-        {' '}
-        {hover ? <u>{item.label}</u> : item.label}
-      </span>
+      <span fg={hover ? color.text : color.dim}> {label}</span>
     </text>
   )
 }

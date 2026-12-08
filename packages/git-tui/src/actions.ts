@@ -3,26 +3,65 @@
 
 import { urlOpener } from '#common/utils/openUrl'
 import { CommandError, gh, git, gitOrNull, run } from './data/exec'
-import type { RebaseState, Repo } from './data/git'
+import {
+  inOtherWorktree,
+  isAncestor,
+  wasRewritten,
+  worktreeName,
+  type RebaseState,
+  type Repo,
+} from './data/git'
 import { listPrs, type Pr } from './data/github'
 import { findMergedBranches, type MergedBranch } from './data/cleanup'
-import { loadModel, type Model, type Row } from './data/model'
+import { loadModel, type Model, type Row, type StackRef } from './data/model'
 import { joinText, type PrText } from './prDescription'
-import { clearSnapshot, restoreSnapshot, saveSnapshot } from './data/undo'
+import {
+  clearSnapshot,
+  readSnapshot,
+  restoreSnapshot,
+  saveSnapshot,
+} from './data/undo'
 import { isMerged, needsSync, stackKey } from './ui/listItems'
 
 // Git cannot open an editor without a terminal. Keep the commit messages.
 const NO_EDITOR = { GIT_EDITOR: 'true' }
 
-// gh stack commands act on the stack of the current branch.
-async function checkout(name: string) {
-  const current = await gitOrNull([
-    'symbolic-ref',
-    '--quiet',
-    '--short',
-    'HEAD',
-  ])
-  if (current !== name) await run('git', ['checkout', name])
+// Read HEAD again: an action can check out other branches before this.
+function currentBranch(): Promise<string | null> {
+  return gitOrNull(['symbolic-ref', '--quiet', '--short', 'HEAD'])
+}
+
+// Stop when another worktree has one of these branches checked out. Git does
+// not check out a branch that another worktree has. A rebase checks out each
+// of its branches, and can stop after it changed some of them: check all of
+// them first.
+function assertNotInOtherWorktree(repo: Repo, names: string[]) {
+  for (const name of names) {
+    const worktree = repo.branches.get(name)?.worktree
+    if (worktree) throw new Error(inOtherWorktree(name, worktree))
+  }
+}
+
+async function checkout(repo: Repo, name: string) {
+  if ((await currentBranch()) === name) return
+  assertNotInOtherWorktree(repo, [name])
+  await run('git', ['checkout', name])
+}
+
+// gh stack commands act on the stack of the current branch. Stay on the
+// current branch when it is in the stack. If not, check out a branch of the
+// stack that no other worktree has: `name` first.
+async function enterStack(repo: Repo, stack: StackRef, name: string) {
+  const current = await currentBranch()
+  if (current && stack.branches.includes(current)) return
+  const free = [name, ...stack.branches].find((n) => {
+    const branch = repo.branches.get(n)
+    return branch && !branch.worktree
+  })
+  if (!free) {
+    throw new Error('other worktrees have all the branches of this stack')
+  }
+  await checkout(repo, free)
 }
 
 function stackCommand(args: string[]) {
@@ -51,9 +90,9 @@ async function explainRebaseError(error: unknown): Promise<never> {
   throw error
 }
 
-export async function checkoutBranch(row: Row): Promise<string> {
+export async function checkoutBranch(repo: Repo, row: Row): Promise<string> {
   if (!row.exists) throw new Error(`${row.name} does not exist locally`)
-  await checkout(row.name)
+  await checkout(repo, row.name)
   return `on ${row.name}`
 }
 
@@ -74,12 +113,12 @@ export async function stackBranch(
 ): Promise<string> {
   await checkBranchName(name)
   if (row.stack) {
-    await checkout(row.stack.top)
+    await checkout(repo, row.stack.top)
     await stackCommand(['add', name])
     return `added ${name} after ${row.stack.top}`
   }
   if (row.kind !== 'branch') throw new Error('select a branch first')
-  await checkout(row.name)
+  await checkout(repo, row.name)
   await stackCommand(['init', '--base', repo.defaultBranch, row.name, name])
   return `made a stack: ${row.name} → ${name}`
 }
@@ -121,7 +160,7 @@ export async function push(
   pr: Pr | undefined,
 ): Promise<string> {
   if (row.stack) {
-    await checkout(row.name)
+    await enterStack(repo, row.stack, row.name)
     await stackCommand(['push'])
     await clearSnapshot(repo.gitDir)
     return 'pushed the stack'
@@ -129,6 +168,11 @@ export async function push(
   if (row.kind !== 'branch')
     throw new Error('push the default branch in a terminal')
   if (row.ahead === 0) throw new Error(`${row.name} has no commits to push`)
+  // The lease does not stop this push: the branch has the old value of
+  // origin. The push would remove the new commits of origin.
+  if (row.rewritten) {
+    throw new Error(`origin/${row.name} was force-pushed: press f first`)
+  }
   await forcePush(['-u', 'origin', row.name])
   await clearSnapshot(repo.gitDir)
   if (pr && pr.status !== 'merged' && pr.status !== 'closed') {
@@ -168,7 +212,7 @@ export async function commit(message: PrText): Promise<string> {
 // Push all the branches of a stack, and open the missing PRs as drafts.
 export async function submitStack(repo: Repo, row: Row): Promise<string> {
   if (!row.stack) throw new Error('select a stack branch')
-  await checkout(row.name)
+  await enterStack(repo, row.stack, row.name)
   await stackCommand(['submit', '--auto'])
   await clearSnapshot(repo.gitDir)
   return 'pushed the stack, PRs opened'
@@ -204,31 +248,96 @@ export async function createPr(
   return number ? `pushed, ${kind} #${number} opened` : `pushed, ${kind} opened`
 }
 
-// Update the default branch from origin. Never force: when the local branch
-// has its own commits, stop.
+// The worktree that has this branch checked out: this one, another one, or
+// none (null).
+export function checkedOutIn(repo: Repo, name: string): string | null {
+  if (repo.currentBranch === name) return repo.worktree
+  return repo.branches.get(name)?.worktree ?? null
+}
+
+// Bring the commits of `upstream` into the local branch `name`. Never lose a
+// commit: when both have new commits, stop. The exception is a force-push
+// of `upstream` (see wasRewritten): the branch then moves to `upstream`,
+// because all its commits were on origin before. Returns the number of new
+// commits, where the files changed (` in worktree x`, or empty), and if
+// the branch took a force-push.
+async function fastForward(
+  repo: Repo,
+  name: string,
+  upstream: string,
+): Promise<{ count: number; where: string; rewritten: boolean }> {
+  const before = await git(['rev-parse', name])
+  let rewritten = false
+  if (!(await isAncestor(name, upstream))) {
+    if (await isAncestor(upstream, name)) {
+      return { count: 0, where: '', rewritten }
+    }
+    rewritten = await wasRewritten(name, upstream)
+    if (!rewritten) {
+      throw new Error(
+        `${name} and ${upstream} both have new commits: not updated. Rebase it in a terminal`,
+      )
+    }
+  }
+  // Git does not fetch into a branch that a worktree has checked out. Change
+  // the branch in that worktree: its files must change with it. `reset
+  // --keep` stops when it would lose changes that are not committed.
+  const worktree = checkedOutIn(repo, name)
+  const where =
+    worktree && worktree !== repo.worktree
+      ? ` in worktree ${worktreeName(worktree)}`
+      : ''
+  if (worktree) {
+    const move = rewritten
+      ? ['reset', '--keep', upstream]
+      : ['merge', '--ff-only', upstream]
+    await run('git', ['-C', worktree, ...move]).catch((error) => {
+      throw new Error(`${name} not updated${where}: ${error.message}`)
+    })
+  } else {
+    await run('git', ['update-ref', `refs/heads/${name}`, upstream, before])
+  }
+  const count = Number(await git(['rev-list', '--count', `${before}..${name}`]))
+  return { count, where, rewritten }
+}
+
+const commits = (n: number) => `${n} commit${n > 1 ? 's' : ''}`
+
+// Update the default branch from origin.
 export async function updateTrunk(repo: Repo): Promise<string> {
   const main = repo.defaultBranch
-  const before = await git(['rev-parse', main])
   // Fetch all of origin, and remove the remote branches that GitHub deleted
   // (for example after a merge).
   await run('git', ['fetch', '--prune', 'origin'])
-  if (repo.currentBranch === main) {
-    await run('git', ['merge', '--ff-only', `origin/${main}`])
-  } else {
-    // Git does not fetch into the branch that is checked out, so this is
-    // safe. It fails when the update is not a fast-forward.
-    await run('git', ['fetch', 'origin', `${main}:${main}`]).catch(() => {
-      throw new Error(`${main} has local commits — not updated`)
-    })
-  }
+  const { count, where } = await fastForward(repo, main, `origin/${main}`)
   // Tell what came: "up to date" alone does not show that a merge came.
-  const count = Number(await git(['rev-list', '--count', `${before}..${main}`]))
   if (!count) return `${main} was already up to date`
-  const pulled = `${main}: pulled ${count} commit${count > 1 ? 's' : ''}`
+  const pulled = `${main}: pulled ${commits(count)}${where}`
   // The other branches do not get the commits: they need a rebase.
   return repo.currentBranch && repo.currentBranch !== main
     ? `${pulled}. Press r on ${repo.currentBranch} to rebase it`
     : pulled
+}
+
+// Get the new commits of the branch from origin, for example commits that
+// another person or a review tool pushed. Also for a branch that another
+// worktree has checked out.
+export async function pull(repo: Repo, row: Row): Promise<string> {
+  if (row.kind === 'trunk') return updateTrunk(repo)
+  const upstream = repo.branches.get(row.name)?.upstream
+  if (!upstream || row.upstreamGone)
+    throw new Error(`${row.name} is not on origin`)
+  const [remote, ...rest] = upstream.split('/')
+  await run('git', ['fetch', remote, rest.join('/')])
+  const { count, where, rewritten } = await fastForward(
+    repo,
+    row.name,
+    upstream,
+  )
+  if (rewritten)
+    return `${row.name}: now at the force-pushed ${upstream}${where}`
+  if (!count) return `${row.name} was already up to date`
+  return `${row.name}: pulled ${commits(count)}${where}`
 }
 
 // One thing that the cleanup can do. The user chooses which ones to run.
@@ -244,6 +353,9 @@ export type CleanupItem =
       remove: boolean
     }
   | { type: 'branch'; branch: MergedBranch }
+  // Worktrees whose folder was deleted. `git worktree prune` removes their
+  // data, and their branches are free again.
+  | { type: 'prune'; worktrees: string[] }
 
 export type CleanupPlan = {
   items: CleanupItem[]
@@ -272,14 +384,23 @@ export async function planCleanup(): Promise<CleanupPlan> {
     items.push({ type: 'stack', key, title, deletes, remove })
   }
   const keep = new Set([...names, model.repo.currentBranch])
-  const merged = await findMergedBranches(model.repo.defaultBranch, keep)
+  const merged = await findMergedBranches(model.repo, keep)
   for (const branch of merged) items.push({ type: 'branch', branch })
+  // A branch item already removes the worktree of its branch.
+  const removed = new Set(merged.map((b) => b.worktree))
+  const missing = model.repo.worktrees.filter(
+    (w) => w.prunable && !removed.has(w.path),
+  )
+  if (missing.length) {
+    items.push({ type: 'prune', worktrees: missing.map((w) => w.path) })
+  }
   return { items, prs }
 }
 
 // Run the chosen items. The stacks go first: gh stack deletes their merged
 // branches itself. A stack that fails does not stop the others, except when
-// a rebase stays in progress: the user fixes it first.
+// a rebase stays in progress: the user fixes it first. The prune goes last:
+// `git worktree remove` of a branch item also works on a deleted folder.
 export async function runCleanup(
   items: CleanupItem[],
   prs: Record<string, Pr>,
@@ -288,6 +409,7 @@ export async function runCleanup(
   const branches = items.flatMap((item) =>
     item.type === 'branch' ? [item.branch] : [],
   )
+  const prune = items.some((item) => item.type === 'prune')
   const failed: string[] = []
   let synced = 0
   let removed = 0
@@ -328,15 +450,19 @@ export async function runCleanup(
       const row = rows.find((r) => r.exists)
       if (!row) continue
       await attempt(title, async () => {
-        if (!(await syncStack(row))) failed.push(`${title}: push failed`)
+        if (!(await syncStack(repo, row))) failed.push(`${title}: push failed`)
         synced++
       })
     }
-    // Check out the branch of the user again. When a sync deleted it, check
-    // out the default branch.
+    // Check out the branch of the user again. When a sync deleted it, go to
+    // the default branch. When another worktree has the default branch,
+    // detach HEAD at it.
     const exists =
       back && (await gitOrNull(['rev-parse', '--verify', `refs/heads/${back}`]))
-    await checkout(exists ? back : repo.defaultBranch)
+    if (exists) await checkout(repo, back)
+    else if (repo.branches.get(repo.defaultBranch)?.worktree)
+      await run('git', ['switch', '--detach', repo.defaultBranch])
+    else await checkout(repo, repo.defaultBranch)
   }
 
   for (const { key, title } of stacks.filter((s) => s.remove)) {
@@ -353,32 +479,52 @@ export async function runCleanup(
     ...(synced ? [`synced ${count(synced)}`] : []),
     ...(removed ? [`removed ${count(removed)}`] : []),
     ...(branches.length ? [await deleteMergedBranches(branches)] : []),
+    ...(prune ? [await pruneWorktrees()] : []),
     ...failed,
   ].join(' · ')
 }
 
+async function pruneWorktrees(): Promise<string> {
+  await run('git', ['worktree', 'prune'])
+  return 'pruned the deleted worktrees'
+}
+
 // Delete local branches whose work is in the default branch. See
 // data/cleanup.ts. A squash-merged branch needs -D: git does not see that
-// merge.
+// merge. Remove the worktree of a branch first. Without --force, git does
+// not remove a worktree with changes or with files that are not tracked:
+// then the branch stays.
 export async function deleteMergedBranches(
   branches: MergedBranch[],
 ): Promise<string> {
   const failed: string[] = []
-  for (const { name, how } of branches) {
-    await run('git', ['branch', how === 'merged' ? '-d' : '-D', name]).catch(
-      () => failed.push(name),
-    )
+  let worktrees = 0
+  for (const { name, how, worktree } of branches) {
+    try {
+      if (worktree) {
+        await removeWorktree(worktree)
+        worktrees++
+      }
+      await run('git', ['branch', how === 'merged' ? '-d' : '-D', name])
+    } catch {
+      failed.push(name)
+    }
   }
   const done = branches.length - failed.length
-  const deleted = `deleted ${done} branch${done === 1 ? '' : 'es'}`
+  const deleted = [
+    `deleted ${done} branch${done === 1 ? '' : 'es'}`,
+    ...(worktrees ? [`${worktrees} worktree${worktrees > 1 ? 's' : ''}`] : []),
+  ].join(' and ')
   return failed.length ? `${deleted}, not ${failed.join(', ')}` : deleted
 }
 
 // Sync the stack of this branch with GitHub: fetch, rebase onto the trunk,
 // push, and delete the local branches of merged PRs. Returns false when the
 // push failed.
-async function syncStack(row: Row): Promise<boolean> {
-  await checkout(row.exists ? row.name : row.stack!.top)
+async function syncStack(repo: Repo, row: Row): Promise<boolean> {
+  const stack = row.stack!
+  assertNotInOtherWorktree(repo, stack.branches)
+  await enterStack(repo, stack, row.exists ? row.name : stack.top)
   const out = await stackCommand(['sync', '--prune']).catch(explainRebaseError)
   // gh stack sync does not force-push. After a rebase, it only warns.
   return !/Push failed/.test(out)
@@ -389,20 +535,23 @@ export async function sync(repo: Repo, row: Row): Promise<string> {
   if (row.kind === 'trunk') return updateTrunk(repo)
   if (!row.stack) throw new Error('sync works on stacks. Use r to rebase')
   await saveSnapshot(repo.gitDir, 'sync', row.stack.branches)
-  if (!(await syncStack(row))) return 'synced, but the push failed: press p'
+  if (!(await syncStack(repo, row)))
+    return 'synced, but the push failed: press p'
   return 'synced the stack'
 }
 
 // Rebase onto the parent, without a push.
 export async function rebase(repo: Repo, row: Row): Promise<string> {
   if (row.stack) {
+    assertNotInOtherWorktree(repo, row.stack.branches)
     await saveSnapshot(repo.gitDir, 'rebase', row.stack.branches)
-    await checkout(row.name)
+    await enterStack(repo, row.stack, row.name)
     await stackCommand(['rebase']).catch(explainRebaseError)
     return 'rebased the stack. Press p to push'
   }
   if (row.kind !== 'branch') throw new Error('nothing to rebase')
   if (row.behind === 0) return `${row.name} already has ${repo.defaultBranch}`
+  assertNotInOtherWorktree(repo, [row.name])
   await saveSnapshot(repo.gitDir, 'rebase', [row.name])
   await run('git', ['rebase', repo.defaultBranch, row.name], {
     env: NO_EDITOR,
@@ -443,11 +592,11 @@ export async function removeStack(repo: Repo, row: Row): Promise<string> {
   const back = repo.currentBranch
   const local = stack.branches.find((name) => repo.branches.has(name))
   if (local) {
-    await checkout(local)
+    await enterStack(repo, stack, local)
     try {
       await stackCommand(['unstack', '--local'])
     } finally {
-      if (back) await checkout(back)
+      if (back) await checkout(repo, back)
     }
     return `removed ${id} from this repository`
   }
@@ -465,6 +614,10 @@ export async function removeStack(repo: Repo, row: Row): Promise<string> {
 // Move the branches back to where they were before the last rebase or
 // sync.
 export async function undo(repo: Repo): Promise<string> {
+  // update-ref also moves a branch that another worktree has checked out,
+  // and then all the files of that worktree show as changed.
+  const snapshot = await readSnapshot(repo.gitDir)
+  if (snapshot) assertNotInOtherWorktree(repo, Object.keys(snapshot.branches))
   const moved = await restoreSnapshot(repo.gitDir, () =>
     abortRebase(repo.rebase),
   )
@@ -481,6 +634,15 @@ export async function deleteBranch(
   if (row.kind !== 'branch')
     throw new Error('only normal branches can be deleted here')
   if (row.isCurrent) throw new Error('you cannot delete the current branch')
+  // Git does not delete a branch that a worktree has checked out: remove the
+  // worktree first. Check the merge before: after a removal, a "not merged"
+  // stop would leave the branch without its worktree.
+  if (row.worktree) {
+    if (!force && !(await isMergedForGit(row.name))) {
+      throw new NotMergedError(row.name)
+    }
+    await removeWorktree(row.worktree)
+  }
   try {
     await run('git', ['branch', force ? '-D' : '-d', row.name])
   } catch (error) {
@@ -493,11 +655,40 @@ export async function deleteBranch(
     }
     throw error
   }
+  const worktree = row.worktree
+    ? ` and worktree ${worktreeName(row.worktree)}`
+    : ''
   if (remote && row.hasRemote) {
     await run('git', ['push', 'origin', '--delete', row.name])
-    return `deleted ${row.name} and origin/${row.name}`
+    return `deleted ${row.name}, origin/${row.name}${worktree}`
   }
-  return `deleted ${row.name}`
+  return `deleted ${row.name}${worktree}`
+}
+
+// The check of `git branch -d`: the branch is merged into its upstream, or
+// into HEAD when it has no upstream.
+async function isMergedForGit(name: string): Promise<boolean> {
+  const upstream = await gitOrNull([
+    'rev-parse',
+    '--abbrev-ref',
+    `${name}@{upstream}`,
+  ])
+  const into = upstream ?? 'HEAD'
+  return (await gitOrNull(['merge-base', '--is-ancestor', name, into])) !== null
+}
+
+// Remove a worktree and its folder. Without --force, git stops when the
+// worktree has changes or files that are not tracked. It removes the ignored
+// files (for example .env).
+async function removeWorktree(path: string): Promise<void> {
+  await run('git', ['worktree', 'remove', path]).catch((error) => {
+    if (/modified or untracked/.test(error.message)) {
+      throw new Error(
+        `worktree ${worktreeName(path)} has changes: nothing deleted`,
+      )
+    }
+    throw error
+  })
 }
 
 export class NotMergedError extends Error {

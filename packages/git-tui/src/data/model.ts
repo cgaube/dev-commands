@@ -22,10 +22,14 @@ export type Row = {
   behind: number
   unpushed: number
   unpulled: number
+  // Origin was force-pushed. See LocalBranch.
+  rewritten: boolean
   hasRemote: boolean
   upstreamGone: boolean
   merged: boolean
   committedAt: number | null
+  // The other worktree that has this branch checked out. See LocalBranch.
+  worktree: string | null
   // The stack of the branch. Only for stack branches.
   stack: StackRef | null
 }
@@ -86,10 +90,12 @@ function localRow(
     behind: b?.behindMain ?? 0,
     unpushed: b?.unpushed ?? 0,
     unpulled: b?.unpulled ?? 0,
+    rewritten: !!b?.rewritten,
     hasRemote: !!b?.upstream && !b.upstreamGone,
     upstreamGone: !!b?.upstreamGone,
     merged: false,
     committedAt: b?.committedAt ?? null,
+    worktree: b?.worktree ?? null,
     stack: null,
   }
 }
